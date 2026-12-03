@@ -102,6 +102,40 @@ impl<'a> ReflectionDatabase<'a> {
     }
 }
 
+/// The evidence available for a concrete class's default-property snapshot.
+/// Captured snapshots can still have individual properties whose defaults are unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefaultCaptureStatus {
+    #[default]
+    Unrecorded,
+    MetadataUnavailable,
+    Withheld,
+    Captured,
+}
+
+/// Why a concrete default cannot authorize synthesis of an absent property value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DefaultUnavailableReason {
+    #[error("the concrete class has no reflection descriptor")]
+    UnknownClass,
+    #[error("the concrete class has no recorded capture evidence")]
+    UnrecordedCapture,
+    #[error("the concrete class has no available public capture metadata")]
+    MetadataUnavailable,
+    #[error("the concrete class was not captured")]
+    CaptureWithheld,
+    #[error("the concrete property's default was not captured")]
+    PropertyNotCaptured,
+}
+
+/// A concrete property's observed default or an explicitly declared serialization policy.
+#[derive(Debug, Clone, Copy)]
+pub enum DefaultPropertyEvidence<'a> {
+    Captured(&'a Variant),
+    Policy(&'a Variant),
+    Unknown(DefaultUnavailableReason),
+}
+
 /// Describes a class of Instance, its properties, and its relation to other
 /// classes of Instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +162,15 @@ pub struct ClassDescriptor<'a> {
     /// defined in serialization or freshly inserted with `Instance.new`.
     #[serde(serialize_with = "crate::serde_util::ordered_map")]
     pub default_properties: HashMap<&'a str, Variant>,
+
+    /// Capture evidence for this concrete class, not a completeness guarantee.
+    /// Legacy databases without this field remain explicitly unverified.
+    #[serde(default)]
+    pub default_capture: DefaultCaptureStatus,
+
+    /// Existing default patches are declared policy, not native observations.
+    #[serde(default, serialize_with = "crate::serde_util::ordered_set")]
+    pub policy_default_properties: HashSet<&'a str>,
 }
 
 impl<'a> ClassDescriptor<'a> {
@@ -139,7 +182,33 @@ impl<'a> ClassDescriptor<'a> {
             superclass: None,
             properties: HashMap::new(),
             default_properties: HashMap::new(),
+            default_capture: DefaultCaptureStatus::Unrecorded,
+            policy_default_properties: HashSet::new(),
         }
+    }
+
+    /// Looks up evidence for an already-canonical property on this concrete class.
+    /// Ancestor defaults never establish the default of an uncaptured subclass.
+    pub fn concrete_default(&self, property_name: &str) -> DefaultPropertyEvidence<'_> {
+        let reason = match self.default_capture {
+            DefaultCaptureStatus::Unrecorded => DefaultUnavailableReason::UnrecordedCapture,
+            DefaultCaptureStatus::MetadataUnavailable => {
+                DefaultUnavailableReason::MetadataUnavailable
+            }
+            DefaultCaptureStatus::Withheld => DefaultUnavailableReason::CaptureWithheld,
+            DefaultCaptureStatus::Captured => {
+                return match self.default_properties.get(property_name) {
+                    Some(value) if self.policy_default_properties.contains(property_name) => {
+                        DefaultPropertyEvidence::Policy(value)
+                    }
+                    Some(value) => DefaultPropertyEvidence::Captured(value),
+                    None => DefaultPropertyEvidence::Unknown(
+                        DefaultUnavailableReason::PropertyNotCaptured,
+                    ),
+                };
+            }
+        };
+        DefaultPropertyEvidence::Unknown(reason)
     }
 }
 
@@ -274,5 +343,86 @@ impl<'a> EnumDescriptor<'a> {
             name,
             items: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod default_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn concrete_evidence_never_inherits_or_promotes_patched_values() {
+        let mut parent = ClassDescriptor::new("Parent");
+        parent.default_capture = DefaultCaptureStatus::Captured;
+        parent
+            .default_properties
+            .insert("Value", Variant::Float32(1.0));
+        let mut child = ClassDescriptor::new("Child");
+        child.superclass = Some("Parent");
+        child.default_capture = DefaultCaptureStatus::Captured;
+        let mut database = ReflectionDatabase::new();
+        database.classes.insert("Parent", parent);
+        database.classes.insert("Child", child);
+        let child = &database.classes["Child"];
+        assert!(database.find_default_property(child, "Value").is_some());
+        assert!(matches!(
+            child.concrete_default("Value"),
+            DefaultPropertyEvidence::Unknown(DefaultUnavailableReason::PropertyNotCaptured)
+        ));
+
+        let mut class = ClassDescriptor::new("Example");
+        class
+            .default_properties
+            .insert("Value", Variant::String(String::new()));
+        class.policy_default_properties.insert("Value");
+        for (status, reason) in [
+            (
+                DefaultCaptureStatus::Unrecorded,
+                DefaultUnavailableReason::UnrecordedCapture,
+            ),
+            (
+                DefaultCaptureStatus::MetadataUnavailable,
+                DefaultUnavailableReason::MetadataUnavailable,
+            ),
+            (
+                DefaultCaptureStatus::Withheld,
+                DefaultUnavailableReason::CaptureWithheld,
+            ),
+        ] {
+            class.default_capture = status;
+            assert!(
+                matches!(class.concrete_default("Value"), DefaultPropertyEvidence::Unknown(actual) if actual == reason)
+            );
+        }
+        class.default_capture = DefaultCaptureStatus::Captured;
+        assert!(
+            matches!(class.concrete_default("Value"), DefaultPropertyEvidence::Policy(Variant::String(value)) if value.is_empty())
+        );
+        class.policy_default_properties.clear();
+        assert!(
+            matches!(class.concrete_default("Value"), DefaultPropertyEvidence::Captured(Variant::String(value)) if value.is_empty())
+        );
+    }
+
+    #[test]
+    fn json_preserves_capture_status_and_legacy_defaults_remain_unverified() {
+        let legacy = r#"{"Name":"Example","Tags":[],"Properties":{},"DefaultProperties":{"Value":{"Float32":1.0}}}"#;
+        let class: ClassDescriptor<'_> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(class.default_capture, DefaultCaptureStatus::Unrecorded);
+        assert!(class.policy_default_properties.is_empty());
+        assert!(matches!(
+            class.concrete_default("Value"),
+            DefaultPropertyEvidence::Unknown(DefaultUnavailableReason::UnrecordedCapture)
+        ));
+
+        let mut class = class;
+        class.default_capture = DefaultCaptureStatus::Captured;
+        class.policy_default_properties.insert("Value");
+        let encoded = serde_json::to_string(&class).unwrap();
+        let decoded: ClassDescriptor<'_> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.default_capture, DefaultCaptureStatus::Captured);
+        assert!(
+            matches!(decoded.concrete_default("Value"), DefaultPropertyEvidence::Policy(Variant::Float32(value)) if *value == 1.0)
+        );
     }
 }

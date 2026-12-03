@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
-use serde::Deserialize;
+use serde::{de::value::MapAccessDeserializer, Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -30,6 +30,10 @@ pub enum DumpClassMember {
     #[serde(rename_all = "PascalCase")]
     Function {
         name: String,
+        #[serde(default)]
+        tags: Vec<Tag>,
+        parameters: Option<Vec<Parameter>>,
+        return_type: Option<FunctionReturnType>,
     },
 
     #[serde(rename_all = "PascalCase")]
@@ -41,6 +45,62 @@ pub enum DumpClassMember {
     Callback {
         name: String,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum FunctionReturnType {
+    Single(SignatureType),
+    Multiple(Vec<SignatureType>),
+}
+
+// Function signatures also use open categories such as Group, unlike property values.
+#[derive(Debug)]
+pub struct SignatureType {
+    pub category: String,
+    pub name: String,
+}
+
+impl<'de> Deserialize<'de> for SignatureType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SignatureVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SignatureVisitor {
+            type Value = SignatureType;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a signature type object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "PascalCase")]
+                struct Fields {
+                    category: String,
+                    name: String,
+                }
+
+                let fields = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(SignatureType {
+                    category: fields.category,
+                    name: fields.name,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SignatureVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Parameter {
+    pub name: String,
+    #[serde(rename = "Type")]
+    pub ty: SignatureType,
 }
 
 #[derive(Debug, Deserialize)]

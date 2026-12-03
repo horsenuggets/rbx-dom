@@ -200,6 +200,7 @@ impl<'a> Patches<'a> {
                     class
                         .default_properties
                         .insert(prop_name, default_value.clone());
+                    class.policy_default_properties.insert(prop_name);
                 }
             }
         }
@@ -239,6 +240,44 @@ impl<'a> Patches<'a> {
                     class
                         .default_properties
                         .insert(prop_name, default_value.clone());
+                    class.policy_default_properties.insert(prop_name);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validates that all migrations in this `Patches` point to valid
+    /// properties.
+    ///
+    /// This could be done in `apply_pre_default` but it runs into issues with
+    /// the borrow checker, so it is easier done after mutating the database
+    /// is done.
+    pub fn validate_migrations<'db>(
+        &'db self,
+        database: &ReflectionDatabase<'db>,
+    ) -> anyhow::Result<()> {
+        for (class_name, class_changes) in &self.change {
+            let class = database.classes.get(class_name).ok_or_else(|| {
+                anyhow!(
+                    "Class {} referenced in change patch does not exist in database",
+                    class_name
+                )
+            })?;
+            for (prop_name, prop_change) in class_changes {
+                let Some(new_serialization) = &prop_change.serialization else {
+                    continue;
+                };
+                match new_serialization {
+                    Serialization::Migrate(migration) => {
+                        for new_name in migration.new_property_names() {
+                            if !class.properties.contains_key(*new_name) {
+                                bail!("Property {class_name}.{new_name} referenced in Migration for {class_name}.{prop_name} does not exist in database")
+                            }
+                        }
+                    }
+                    _ => continue,
                 }
             }
         }
@@ -347,5 +386,100 @@ impl<'db, 'a> From<&'db Serialization<'a>> for PropertySerialization<'db> {
             }
             Serialization::Migrate(migration) => PropertySerialization::Migrate(migration.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_reflection::{ClassDescriptor, DefaultCaptureStatus, DefaultPropertyEvidence};
+    use rbx_types::VariantType;
+
+    #[test]
+    fn default_patches_record_descendant_policy_without_promoting_capture() {
+        let patches = Patches {
+            change: HashMap::from([(
+                "Base",
+                HashMap::from([(
+                    "Value",
+                    PropertyChange {
+                        data_type: None,
+                        alias_for: None,
+                        serialization: None,
+                        scriptability: None,
+                        default_value: Some(Variant::Bool(false)),
+                    },
+                )]),
+            )]),
+            add: HashMap::from([(
+                "Base",
+                HashMap::from([(
+                    "Added",
+                    PropertyAdd {
+                        data_type: DataType::Value(VariantType::Bool),
+                        alias_for: None,
+                        serialization: Some(Serialization::Serializes),
+                        scriptability: Scriptability::None,
+                        default_value: Some(Variant::Bool(true)),
+                    },
+                )]),
+            )]),
+        };
+        let mut database = ReflectionDatabase::new();
+        let mut base = ClassDescriptor::new("Base");
+        base.properties.insert(
+            "Value",
+            PropertyDescriptor::new("Value", DataType::Value(VariantType::Bool)),
+        );
+        base.default_properties.insert("Value", Variant::Bool(true));
+        base.default_capture = DefaultCaptureStatus::Captured;
+        database.classes.insert("Base", base);
+        let descendants = [
+            ("CapturedChild", DefaultCaptureStatus::Captured),
+            (
+                "UnavailableChild",
+                DefaultCaptureStatus::MetadataUnavailable,
+            ),
+            ("UnrecordedChild", DefaultCaptureStatus::Unrecorded),
+            ("WithheldChild", DefaultCaptureStatus::Withheld),
+        ];
+        for (name, status) in descendants {
+            let mut class = ClassDescriptor::new(name);
+            class.superclass = Some("Base");
+            class.default_capture = status;
+            database.classes.insert(name, class);
+        }
+        database
+            .classes
+            .insert("Unrelated", ClassDescriptor::new("Unrelated"));
+        patches.apply_pre_default(&mut database).unwrap();
+        patches.apply_post_default(&mut database).unwrap();
+        for (name, status) in descendants
+            .into_iter()
+            .chain([("Base", DefaultCaptureStatus::Captured)])
+        {
+            let class = &database.classes[name];
+            assert_eq!(class.default_capture, status);
+            assert_eq!(class.default_properties["Value"], Variant::Bool(false));
+            assert_eq!(class.default_properties["Added"], Variant::Bool(true));
+            for property in ["Added", "Value"] {
+                assert!(class.policy_default_properties.contains(property));
+                if status == DefaultCaptureStatus::Captured {
+                    assert!(matches!(
+                        class.concrete_default(property),
+                        DefaultPropertyEvidence::Policy(_)
+                    ));
+                } else {
+                    assert!(matches!(
+                        class.concrete_default(property),
+                        DefaultPropertyEvidence::Unknown(_)
+                    ));
+                }
+            }
+        }
+        assert!(database.classes["Unrelated"].default_properties.is_empty());
+        assert!(database.classes["Unrelated"]
+            .policy_default_properties
+            .is_empty());
     }
 }

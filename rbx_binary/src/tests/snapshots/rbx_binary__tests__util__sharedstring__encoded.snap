@@ -8,8 +8,6 @@ chunks:
   - Sstr:
       version: 0
       entries:
-        - len: 15
-          hash: 8cc3bedee8c6f1665b095f856c22c4e527c622836340557c50ffaa83159a87b7
         - len: 36
           hash: 9262df03156e7ba931096479dc69773b7674d01299e9a832118c53cc21f388ed
         - len: 36
@@ -77,7 +75,7 @@ chunks:
       prop_name: ModelMeshData
       prop_type: SharedString
       values:
-        - 4
+        - 3
   - Prop:
       type_id: 1
       prop_name: ModelMeshSize
@@ -160,19 +158,6 @@ chunks:
         - false
         - false
         - false
-  - Prop:
-      type_id: 0
-      prop_name: AssetId
-      prop_type: String
-      values:
-        - "https://www.roblox.com//asset/?id=2892119179"
-        - "https://www.roblox.com//asset/?id=2892119179"
-        - ""
-        - "https://www.roblox.com//asset/?id=2892119179"
-        - "https://www.roblox.com//asset/?id=2892119179"
-        - "https://www.roblox.com//asset/?id=2892119179"
-        - ""
-        - "https://www.roblox.com//asset/?id=2892119179"
   - Prop:
       type_id: 0
       prop_name: AttributesSerialize
@@ -477,14 +462,14 @@ chunks:
       prop_name: ChildData2
       prop_type: SharedString
       values:
-        - 4
-        - 4
-        - 4
-        - 4
-        - 4
-        - 4
-        - 4
-        - 4
+        - 3
+        - 3
+        - 3
+        - 3
+        - 3
+        - 3
+        - 3
+        - 3
   - Prop:
       type_id: 0
       prop_name: CollisionGroup
@@ -540,6 +525,19 @@ chunks:
         - - 159
           - 161
           - 172
+  - Prop:
+      type_id: 0
+      prop_name: Content
+      prop_type: Content
+      values:
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
+        - None
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
+        - None
+        - Uri: "https://www.roblox.com//asset/?id=2892119179"
   - Prop:
       type_id: 0
       prop_name: CustomPhysicalProperties
@@ -769,14 +767,14 @@ chunks:
       prop_name: MeshData2
       prop_type: SharedString
       values:
-        - 4
-        - 4
-        - 2
-        - 4
-        - 4
-        - 4
+        - 3
+        - 3
         - 1
-        - 4
+        - 3
+        - 3
+        - 3
+        - 0
+        - 3
   - Prop:
       type_id: 0
       prop_name: Name
@@ -795,14 +793,14 @@ chunks:
       prop_name: PhysicalConfigData
       prop_type: SharedString
       values:
-        - 6
-        - 6
         - 5
-        - 6
-        - 6
-        - 6
-        - 3
-        - 6
+        - 5
+        - 4
+        - 5
+        - 5
+        - 5
+        - 2
+        - 5
   - Prop:
       type_id: 0
       prop_name: PhysicsData

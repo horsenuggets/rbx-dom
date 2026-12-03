@@ -205,6 +205,7 @@ mod tests {
     // the NaN and Infinity removed. This is pasted raw as to not create a
     // circular dependency in test
     // (rbx_types -> rbx_xml/rbx_binary -> rbx_types)
+    #[cfg(feature = "serde")]
     const ATTRIBUTES_BASE64: &str = "\
         DQAAAAcAAABCb29sZWFuAwEKAAAAQnJpY2tDb2xvcg7sAwAABgAAAENvbG9yMw+joiI/AAAA\
         AAAAgD8NAAAAQ29sb3JTZXF1ZW5jZRkDAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAA\

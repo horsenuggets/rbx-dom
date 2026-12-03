@@ -87,6 +87,11 @@ pub(crate) enum DecodeErrorKind {
     },
     InvalidContent(&'static str),
     NameMustBeString(VariantType),
+    InstanceLimitExceeded,
+    UnresolvedReference {
+        property_name: String,
+        referent: String,
+    },
     UnsupportedPropertyConversion {
         class_name: String,
         property_name: String,
@@ -121,6 +126,14 @@ impl fmt::Display for DecodeErrorKind {
                 property_name,
             } => write!(output, "Property {class_name}.{property_name} is unknown"),
             InvalidContent(explain) => write!(output, "Invalid text content: {explain}"),
+            InstanceLimitExceeded => write!(output, "Decoded instances exceed the configured count or depth limit"),
+            UnresolvedReference {
+                property_name,
+                referent,
+            } => write!(
+                output,
+                "Property \"{property_name}\" has unresolved reference \"{referent}\""
+            ),
             NameMustBeString(ty) => write!(
                 output,
                 "The 'Name' property must be of type String, but it was {ty:?}"
@@ -226,6 +239,7 @@ pub(crate) enum EncodeErrorKind {
         message: String,
     },
     UnsupportedFontStyle(rbx_dom_weak::types::FontStyle),
+    UnsupportedAssetContentMapBundle,
 }
 
 impl fmt::Display for EncodeErrorKind {
@@ -255,7 +269,11 @@ impl fmt::Display for EncodeErrorKind {
                 "Property {class_name}.{property_name} is expected to be of type {expected_type:?}, but it was of type {actual_type:?} \
                  When trying to convert the value, this error occured: {message}"
             ),
-            UnsupportedFontStyle(style) => write!(output, "Cannot serialize FontStyle of type {style:?}")
+            UnsupportedFontStyle(style) => write!(output, "Cannot serialize FontStyle of type {style:?}"),
+            UnsupportedAssetContentMapBundle => write!(
+                output,
+                "AssetContentMap values that refer to a bundle asset cannot be written to XML files"
+            ),
         }
     }
 }
@@ -272,7 +290,8 @@ impl std::error::Error for EncodeErrorKind {
             UnknownProperty { .. }
             | UnsupportedPropertyType(_)
             | UnsupportedPropertyConversion { .. }
-            | UnsupportedFontStyle(_) => None,
+            | UnsupportedFontStyle(_)
+            | UnsupportedAssetContentMapBundle => None,
         }
     }
 }

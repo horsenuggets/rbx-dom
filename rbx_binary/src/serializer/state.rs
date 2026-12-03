@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{btree_map, hash_map, BTreeMap},
     io::Write,
 };
@@ -7,21 +6,19 @@ use std::{
 use ahash::{HashMap, HashMapExt};
 use rbx_dom_weak::{
     types::{
-        Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
-        ColorSequenceKeypoint, Content, ContentId, ContentType, Enum, EnumItem, Faces, Font,
-        MaterialColors, Matrix3, NetAssetRef, NumberRange, NumberSequence, NumberSequenceKeypoint,
-        PhysicalProperties, Ray, Rect, Ref, SecurityCapabilities, SharedString, Tags, UDim, UDim2,
-        UniqueId, Variant, VariantType, Vector2, Vector3, Vector3int16,
+        Color3uint8, ContentType, EnumItem, Matrix3, PhysicalProperties, Ref, SharedString,
+        Variant, VariantType,
     },
     Instance, Ustr, UstrMap, WeakDom,
 };
 
 use rbx_reflection::{
-    ClassDescriptor, ClassTag, PropertyKind, PropertyMigration, PropertySerialization,
-    ReflectionDatabase,
+    ClassDescriptor, ClassTag, DefaultPropertyEvidence, DefaultUnavailableReason, PropertyKind,
+    PropertyMigration, PropertySerialization, ReflectionDatabase,
 };
 
 use crate::{
+    asset_content_map::write_asset_content_map,
     chunk::ChunkBuilder,
     core::{
         find_property_descriptors, PropertyDescriptors, RbxWriteExt, FILE_MAGIC_HEADER,
@@ -70,8 +67,11 @@ pub(super) struct SerializerState<'dom, 'db, W> {
 }
 
 #[derive(Debug, Clone)]
-enum PropInfoResolution {
-    MigratesTo(Vec<usize>),
+enum PropInfoResolution<'db> {
+    MigratesTo {
+        migration: &'db PropertyMigration<'db>,
+        indices: Vec<usize>,
+    },
     SerializesTo(usize),
     DoesNotSerialize,
 }
@@ -112,7 +112,7 @@ struct TypeInfo<'dom, 'db> {
     /// Most property names resolve to one serialized property. Migration source
     /// properties may resolve to several serialized properties when one old
     /// property expands into multiple new properties.
-    resolved_properties_by_visited_name: UstrMap<PropInfoResolution>,
+    resolved_properties_by_visited_name: UstrMap<PropInfoResolution<'db>>,
 
     /// Maps canonical property names to entries in `self.properties`.
     ///
@@ -149,46 +149,65 @@ struct PropInfo<'dom> {
     /// name for the property.
     serialized_name: Ustr,
 
-    /// References to logical property values.  May be collected from multiple
-    /// property names like `BasePart.Size` and `BasePart.size`.
+    /// Borrowed authored or default values, collected from canonical names and aliases.
     values: Vec<&'dom Variant>,
 
-    /// The default value for this property that should be used if any instances
-    /// are missing this property.
-    ///
-    /// With the exception of newly-added properties, Roblox Studio will create
-    /// files with instances that contain every property. When mixing old and
-    /// newly-saved instances, or mixing instances generated from other tools,
-    /// some properties may be missing. They will be populated from this value.
-    ///
-    /// Default values are first populated from the reflection database, if
-    /// present, followed by an educated guess based on the type of the value.
-    default_value: &'dom Variant,
+    /// Converted migration values override only their source rows. Keeping these sparse
+    /// avoids storing a full owned Variant in every ordinary borrowed column cell.
+    migrated_values: HashMap<usize, Variant>,
 
-    /// If a logical property has a migration associated with it (i.e. BrickColor ->
-    /// Color, Font -> FontFace), this field contains Some(PropertyMigration). Otherwise,
-    /// it is None.
-    migration: Option<&'dom PropertyMigration<'dom>>,
+    /// Only concrete capture evidence or declared policy can fill absent rows.
+    /// An unavailable default is harmless for a fully authored column.
+    default_value: Result<&'dom Variant, DefaultUnavailableReason>,
 }
 impl<'dom> PropInfo<'dom> {
+    fn values(&self) -> impl ExactSizeIterator<Item = &Variant> {
+        self.values
+            .iter()
+            .enumerate()
+            .map(move |(index, value)| self.migrated_values.get(&index).unwrap_or(value))
+    }
+
     /// This function extends `self.values` with `self.default_value` values.
     /// Previous instances may not have traversed all properties, but
     /// all `PropInfo.values` must have the same length as
     /// `TypeInfo.instances.len()` to serialize PROP chunks correctly.
-    fn extend_with_default(&mut self, desired_len: usize) {
+    fn extend_with_default(
+        &mut self,
+        desired_len: usize,
+        type_name: &str,
+        instances: &[&Instance],
+        dom: &WeakDom,
+    ) -> Result<(), InnerError> {
         let current_len = self.values.len();
-        let Some(additional) = desired_len.checked_sub(current_len) else {
-            panic!(
-                "desired_len ({}) must be greater than or equal to current_len ({})",
-                desired_len, current_len
-            );
-        };
+        let additional = desired_len
+            .checked_sub(current_len)
+            .expect("the desired column length must be at least the current column length");
+        if additional == 0 {
+            return Ok(());
+        }
+        let default_value = self
+            .default_value
+            .map_err(|reason| InnerError::MissingDefault {
+                type_name: type_name.to_owned(),
+                prop_name: self.canonical_name.to_string(),
+                instance_full_name: dom.full_path_of(instances[current_len].referent(), "."),
+                reason,
+            })?;
         self.values
-            .extend(core::iter::repeat_n(self.default_value, additional));
+            .extend(core::iter::repeat_n(default_value, additional));
+        Ok(())
     }
 
     /// Add this instance's value, unless this logical property already has one.
-    fn push_value_for_instance(&mut self, desired_len: usize, value: &'dom Variant) {
+    fn push_value_for_instance(
+        &mut self,
+        desired_len: usize,
+        value: &'dom Variant,
+        type_name: &str,
+        instances: &[&Instance],
+        dom: &WeakDom,
+    ) -> Result<(), InnerError> {
         if self.values.len() > desired_len {
             // This property for this instance has already been assigned a value. This can
             // happen when this property is a migration target, and the instance has
@@ -198,21 +217,12 @@ impl<'dom> PropInfo<'dom> {
             // That's very strange, but the specified value should take precedence, and we
             // cannot push an additional value because that would corrupt the alignment
             // between PropInfo.values and TypeInfo.instances.
-            return;
+            return Ok(());
         }
 
-        self.extend_with_default(desired_len);
+        self.extend_with_default(desired_len, type_name, instances, dom)?;
         self.values.push(value);
-    }
-
-    /// Set the migration
-    fn set_migration(&mut self, m_new: &'dom PropertyMigration) {
-        if let Some(m_old) = self.migration {
-            // Check that migrations do not conflict if one already exists
-            assert_eq!(m_old, m_new, "Migration must not change after being set");
-        } else {
-            self.migration = Some(m_new);
-        }
+        Ok(())
     }
 }
 
@@ -374,23 +384,16 @@ fn get_or_create_prop_info<'dom>(
     properties: &mut Vec<PropInfo<'dom>>,
     prop_info_indices_by_canonical_name: &mut UstrMap<usize>,
     type_name: Ustr,
-    default_value: &'dom Variant,
+    default_value: Result<&'dom Variant, DefaultUnavailableReason>,
     SerializedProperty {
         canonical_name,
         serialized_name,
         serialized_ty,
     }: SerializedProperty,
-    migration: Option<&'dom PropertyMigration>,
 ) -> Result<usize, InnerError> {
     let vacant_entry = match prop_info_indices_by_canonical_name.entry(canonical_name) {
         hash_map::Entry::Occupied(occupied_entry) => {
             let &prop_info_index = occupied_entry.get();
-            // The visited property may contain a migration that the logical
-            // property has not been made aware of yet.
-            if let Some(migration) = migration {
-                properties[prop_info_index].set_migration(migration);
-            }
-
             return Ok(prop_info_index);
         }
         hash_map::Entry::Vacant(vacant_entry) => vacant_entry,
@@ -411,8 +414,8 @@ fn get_or_create_prop_info<'dom>(
         canonical_name,
         serialized_name,
         values: Vec::new(),
+        migrated_values: HashMap::new(),
         default_value,
-        migration,
     };
 
     // Insert the new PropInfo into our properties list, and record its index
@@ -428,12 +431,11 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
     /// contains the indices into TypeInfo.properties of the relevant PropInfos.
     fn resolve_visited_property(
         &mut self,
-        push_sstr: &mut impl FnMut(&Variant),
         database: &'db ReflectionDatabase<'db>,
         type_name: Ustr,
         prop_name: Ustr,
         sample_value: &Variant,
-    ) -> Result<&PropInfoResolution, InnerError> {
+    ) -> Result<&PropInfoResolution<'db>, InnerError> {
         let class = self.class_descriptor;
 
         // Check if visited property has already been resolved, return the
@@ -452,41 +454,25 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
 
         // Use a closure to reduce the argument count of get_or_create_prop_info
         let class_descriptor = self.class_descriptor;
-        let mut default_value =
-            |serialized_property: &SerializedProperty| -> Result<_, InnerError> {
-                let default_value = class_descriptor
-                    .and_then(|class| {
-                        database.find_default_property(class, &serialized_property.canonical_name)
-                    })
-                    .or_else(|| fallback_default_value(serialized_property.serialized_ty))
-                    .ok_or_else(|| {
-                        // Since we don't know how to generate the default value
-                        // for this property, we consider it unsupported.
-                        InnerError::UnsupportedPropType {
-                            type_name: type_name.to_string(),
-                            prop_name: serialized_property.canonical_name.to_string(),
-                            prop_type: format!("{:?}", serialized_property.serialized_ty),
-                        }
-                    })?;
-
-                // There's no assurance that the default SharedString value
-                // will actually get serialized inside of the SSTR chunk, so we
-                // check here just to make sure.
-                push_sstr(default_value);
-
-                Ok(default_value)
-            };
+        let default_value = |serialized_property: &SerializedProperty| match class_descriptor
+            .map(|class| class.concrete_default(&serialized_property.canonical_name))
+        {
+            Some(
+                DefaultPropertyEvidence::Captured(value) | DefaultPropertyEvidence::Policy(value),
+            ) => Ok(value),
+            Some(DefaultPropertyEvidence::Unknown(reason)) => Err(reason),
+            None => Err(DefaultUnavailableReason::UnknownClass),
+        };
 
         let resolved_property = match serialization {
             SerializationResolution::Property(serialized_property) => {
-                let default_value = default_value(&serialized_property)?;
+                let default_value = default_value(&serialized_property);
                 let prop_info_index = get_or_create_prop_info(
                     &mut self.properties,
                     &mut self.prop_info_indices_by_canonical_name,
                     type_name,
                     default_value,
                     serialized_property,
-                    None,
                 )?;
                 PropInfoResolution::SerializesTo(prop_info_index)
             }
@@ -494,20 +480,22 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
                 let mut prop_info_indices = Vec::with_capacity(targets.len());
 
                 for serialized_property in targets {
-                    let default_value = default_value(&serialized_property)?;
+                    let default_value = default_value(&serialized_property);
                     let prop_info_index = get_or_create_prop_info(
                         &mut self.properties,
                         &mut self.prop_info_indices_by_canonical_name,
                         type_name,
                         default_value,
                         serialized_property,
-                        Some(migration),
                     )?;
 
                     prop_info_indices.push(prop_info_index);
                 }
 
-                PropInfoResolution::MigratesTo(prop_info_indices)
+                PropInfoResolution::MigratesTo {
+                    migration,
+                    indices: prop_info_indices,
+                }
             }
         };
 
@@ -581,6 +569,30 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
             }
         }
 
+        // Complete every column before output starts or SSTR IDs are assigned.
+        for (type_name, type_info) in &mut self.type_infos.values {
+            for property in &mut type_info.properties {
+                property.extend_with_default(
+                    type_info.instances.len(),
+                    type_name,
+                    &type_info.instances,
+                    self.dom,
+                )?;
+                for value in property.values() {
+                    // Only values actually written belong in the shared repository.
+                    let shared_string = match value {
+                        Variant::SharedString(value) => value,
+                        Variant::NetAssetRef(value) => value.as_ref(),
+                        _ => continue,
+                    };
+                    if !self.shared_string_ids.contains_key(shared_string) {
+                        self.shared_string_ids.insert(shared_string.clone(), 0);
+                        self.shared_strings.push(shared_string.clone());
+                    }
+                }
+            }
+        }
+
         // Sort shared_strings by their hash, to ensure they are deterministically added
         // into the SSTR chunk, then assign them corresponding ids
         self.shared_strings.sort_by_key(SharedString::hash);
@@ -603,8 +615,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         let SerializerState {
             serializer: Serializer { database, .. },
             type_infos,
-            shared_strings,
-            shared_string_ids,
+            dom,
             ..
         } = self;
 
@@ -617,31 +628,12 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         let desired_len = type_info.instances.len();
         type_info.instances.push(instance);
 
-        // Helper to track a SharedString Variant
-        let mut push_sstr = |variant: &Variant| {
-            if let Variant::SharedString(sstr) = variant {
-                if !shared_string_ids.contains_key(sstr) {
-                    shared_string_ids.insert(sstr.clone(), 0);
-                    shared_strings.push(sstr.clone());
-                }
-            } else if let Variant::NetAssetRef(net) = variant {
-                // NetAssetRef is serialized identically as `SharedString` and
-                // uses the same repository, so we just treat them all the same
-                let sstr_ref = net.as_ref();
-                if !shared_string_ids.contains_key(sstr_ref) {
-                    shared_string_ids.insert(sstr_ref.clone(), 0);
-                    shared_strings.push(sstr_ref.clone())
-                }
-            }
-        };
-
         // List mapping PropInfo indices to a property value reference, for any
         // migrated properties.
         let mut deferred_migrations = Vec::new();
 
         for (prop_name, prop_value) in &instance.properties {
             let resolved_property = type_info.resolve_visited_property(
-                &mut push_sstr,
                 database,
                 instance.class,
                 *prop_name,
@@ -652,34 +644,48 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                 PropInfoResolution::DoesNotSerialize => {
                     // Property does not serialize, skip
                 }
-                PropInfoResolution::MigratesTo(prop_info_indices) => {
-                    // Discover and track any shared strings we come across.
-                    push_sstr(prop_value);
-
+                PropInfoResolution::MigratesTo { migration, indices } => {
                     // This property migrates to one or more other properties. Populate
                     // deferred_migrations with its indices and value, and wait until
                     // later to push its instance value, because we don't know yet if the
                     // instance specifies any of the migration target properties, which
                     // should take precedence.
-                    deferred_migrations.push((prop_info_indices.clone(), prop_value));
+                    deferred_migrations.push((*migration, indices.clone(), prop_value));
                 }
                 &PropInfoResolution::SerializesTo(prop_info_index) => {
                     // This property does not migrate, so no need to fill deferred_migrations
                     // and we may proceed
 
-                    // Discover and track any shared strings we come across.
-                    push_sstr(prop_value);
-
                     let prop_info = &mut type_info.properties[prop_info_index];
-                    prop_info.push_value_for_instance(desired_len, prop_value);
+                    prop_info.push_value_for_instance(
+                        desired_len,
+                        prop_value,
+                        &instance.class,
+                        &type_info.instances,
+                        dom,
+                    )?;
                 }
             };
         }
 
-        for (prop_info_indices, prop_value) in deferred_migrations {
+        for (migration, prop_info_indices, prop_value) in deferred_migrations {
             for prop_info_index in prop_info_indices {
                 let prop_info = &mut type_info.properties[prop_info_index];
-                prop_info.push_value_for_instance(desired_len, prop_value);
+                // Explicit targets take precedence, and target defaults never pass
+                // through a legacy source conversion.
+                if prop_info.values.len() > desired_len {
+                    continue;
+                }
+                prop_info.push_value_for_instance(
+                    desired_len,
+                    prop_value,
+                    &instance.class,
+                    &type_info.instances,
+                    dom,
+                )?;
+                if let Ok(value) = migration.perform(prop_value) {
+                    prop_info.migrated_values.insert(desired_len, value);
+                }
             }
         }
 
@@ -912,11 +918,6 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                     prop_info.prop_type
                 );
 
-                // Ensure the number of values matches the number of referents.
-                // This happens when instances of the same class have different
-                // sets of properties.
-                prop_info.extend_with_default(instances.len());
-
                 // Helper to generate a type mismatch error with context from
                 // this chunk.
                 let type_mismatch =
@@ -937,46 +938,28 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                     prop_type: format!("{:?}", bad_value.ty()),
                 };
 
-                if let Some(property_migration) = prop_info.migration {
-                    let migrated_values: Vec<_> = prop_info
-                        .values
-                        .iter()
-                        .map(|&value| {
-                            property_migration
-                                .perform(value)
-                                // Take original if migration failed
-                                .map_or(Cow::Borrowed(value), Cow::Owned)
-                        })
-                        .collect();
-
-                    write_prop_values(
-                        chunk,
-                        id_to_referent,
-                        shared_string_ids,
-                        prop_info.prop_type,
-                        migrated_values.iter().map(Cow::as_ref).enumerate(),
-                        type_mismatch,
-                        invalid_value,
-                    )?;
-                } else {
-                    write_prop_values(
-                        chunk,
-                        id_to_referent,
-                        shared_string_ids,
-                        prop_info.prop_type,
-                        prop_info.values.iter().copied().enumerate(),
-                        type_mismatch,
-                        invalid_value,
-                    )?;
-                };
+                write_prop_values(
+                    chunk,
+                    id_to_referent,
+                    shared_string_ids,
+                    prop_info.prop_type,
+                    prop_info.serialized_name.as_str(),
+                    prop_info.values().enumerate(),
+                    type_mismatch,
+                    invalid_value,
+                )?;
 
                 Ok(())
             }
+            // TODO: Remove serialized_name. It's only used for special casing
+            // PropertiesSerialize so to write the 0 length when they're empty.
+            #[allow(clippy::too_many_arguments)]
             fn write_prop_values<'a, I, TypeMismatch, InvalidValue>(
                 chunk: &mut ChunkBuilder,
                 id_to_referent: &HashMap<Ref, i32>,
                 shared_string_ids: &HashMap<SharedString, u32>,
                 prop_type: Type,
+                serialized_name: &str,
                 values: I,
                 type_mismatch: TypeMismatch,
                 invalid_value: InvalidValue,
@@ -1009,6 +992,15 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                                     value
                                         .to_writer(&mut buf)
                                         .map_err(|_| invalid_value(i, rbx_value))?;
+
+                                    // Roblox requires PropertiesSerialize to
+                                    // write its length even when there are no
+                                    // attributes. An empty attributes value
+                                    // serializes to nothing, so we write a 0
+                                    // count in its place.
+                                    if buf.is_empty() && serialized_name == "PropertiesSerialize" {
+                                        buf.extend_from_slice(&0u32.to_le_bytes());
+                                    }
 
                                     chunk.write_binary_string(&buf)?;
                                 }
@@ -1603,6 +1595,15 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                         // we will need to add it here.
                         chunk.write_le_u32(0)?;
                     }
+                    Type::AssetContentMap => {
+                        for (i, rbx_value) in values {
+                            if let Variant::AssetContentMap(value) = rbx_value {
+                                write_asset_content_map(chunk, value)?;
+                            } else {
+                                return type_mismatch(i, rbx_value, "AssetContentMap");
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1664,107 +1665,4 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
 
         Ok(())
     }
-}
-fn fallback_default_value(rbx_type: VariantType) -> Option<&'static Variant> {
-    use std::sync::LazyLock;
-    static DEFAULT_STRING: Variant = Variant::String(String::new());
-    static DEFAULT_BINARYSTRING: Variant = Variant::BinaryString(BinaryString::new());
-    static DEFAULT_BOOL: Variant = Variant::Bool(false);
-    static DEFAULT_INT32: Variant = Variant::Int32(0);
-    static DEFAULT_FLOAT32: Variant = Variant::Float32(0.0);
-    static DEFAULT_FLOAT64: Variant = Variant::Float64(0.0);
-    static DEFAULT_UDIM: Variant = Variant::UDim(UDim::new(0.0, 0));
-    static DEFAULT_UDIM2: Variant =
-        Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)));
-    static DEFAULT_RAY: Variant = Variant::Ray(Ray::new(
-        Vector3::new(0.0, 0.0, 0.0),
-        Vector3::new(0.0, 0.0, 0.0),
-    ));
-    static DEFAULT_FACES: Variant = Variant::Faces(Faces::from_bits(0).unwrap());
-    static DEFAULT_AXES: Variant = Variant::Axes(Axes::from_bits(0).unwrap());
-    static DEFAULT_BRICKCOLOR: Variant = Variant::BrickColor(BrickColor::MediumStoneGrey);
-    static DEFAULT_CFRAME: Variant = Variant::CFrame(CFrame::identity());
-    static DEFAULT_ENUM: Variant = Variant::Enum(Enum::from_u32(u32::MAX));
-    static DEFAULT_COLOR3: Variant = Variant::Color3(Color3::new(0.0, 0.0, 0.0));
-    static DEFAULT_VECTOR2: Variant = Variant::Vector2(Vector2::new(0.0, 0.0));
-    static DEFAULT_VECTOR3: Variant = Variant::Vector3(Vector3::new(0.0, 0.0, 0.0));
-    static DEFAULT_REF: Variant = Variant::Ref(Ref::none());
-    static DEFAULT_VECTOR3INT16: Variant = Variant::Vector3int16(Vector3int16::new(0, 0, 0));
-    static DEFAULT_NUMBERSEQUENCE: LazyLock<Variant> = LazyLock::new(|| {
-        Variant::NumberSequence(NumberSequence {
-            keypoints: vec![
-                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
-                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
-            ],
-        })
-    });
-    static DEFAULT_COLORSEQUENCE: LazyLock<Variant> = LazyLock::new(|| {
-        Variant::ColorSequence(ColorSequence {
-            keypoints: vec![
-                ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
-                ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
-            ],
-        })
-    });
-    static DEFAULT_NUMBERRANGE: Variant = Variant::NumberRange(NumberRange::new(0.0, 0.0));
-    static DEFAULT_RECT: Variant =
-        Variant::Rect(Rect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0)));
-    static DEFAULT_PHYSICALPROPERTIES: Variant =
-        Variant::PhysicalProperties(PhysicalProperties::Default);
-    static DEFAULT_COLOR3UINT8: Variant = Variant::Color3uint8(Color3uint8::new(0, 0, 0));
-    static DEFAULT_INT64: Variant = Variant::Int64(0);
-    static DEFAULT_SHAREDSTRING: LazyLock<Variant> =
-        LazyLock::new(|| Variant::SharedString(SharedString::new(Vec::new())));
-    static DEFAULT_OPTIONALCFRAME: Variant = Variant::OptionalCFrame(None);
-    static DEFAULT_TAGS: Variant = Variant::Tags(Tags::new());
-    static DEFAULT_CONTENTID: Variant = Variant::ContentId(ContentId::new());
-    static DEFAULT_ATTRIBUTES: Variant = Variant::Attributes(Attributes::new());
-    static DEFAULT_UNIQUEID: Variant = Variant::UniqueId(UniqueId::nil());
-    static DEFAULT_FONT: LazyLock<Variant> = LazyLock::new(|| Variant::Font(Font::default()));
-    static DEFAULT_MATERIALCOLORS: Variant = Variant::MaterialColors(MaterialColors::new());
-    static DEFAULT_SECURITYCAPABILITIES: Variant =
-        Variant::SecurityCapabilities(SecurityCapabilities::from_bits(0));
-    static DEFAULT_CONTENT: Variant = Variant::Content(Content::none());
-    static DEFAULT_NETASSETREF: LazyLock<Variant> =
-        LazyLock::new(|| Variant::NetAssetRef(NetAssetRef::new(Vec::new())));
-    Some(match rbx_type {
-        VariantType::String => &DEFAULT_STRING,
-        VariantType::BinaryString => &DEFAULT_BINARYSTRING,
-        VariantType::Bool => &DEFAULT_BOOL,
-        VariantType::Int32 => &DEFAULT_INT32,
-        VariantType::Float32 => &DEFAULT_FLOAT32,
-        VariantType::Float64 => &DEFAULT_FLOAT64,
-        VariantType::UDim => &DEFAULT_UDIM,
-        VariantType::UDim2 => &DEFAULT_UDIM2,
-        VariantType::Ray => &DEFAULT_RAY,
-        VariantType::Faces => &DEFAULT_FACES,
-        VariantType::Axes => &DEFAULT_AXES,
-        VariantType::BrickColor => &DEFAULT_BRICKCOLOR,
-        VariantType::CFrame => &DEFAULT_CFRAME,
-        VariantType::Enum => &DEFAULT_ENUM,
-        VariantType::Color3 => &DEFAULT_COLOR3,
-        VariantType::Vector2 => &DEFAULT_VECTOR2,
-        VariantType::Vector3 => &DEFAULT_VECTOR3,
-        VariantType::Ref => &DEFAULT_REF,
-        VariantType::Vector3int16 => &DEFAULT_VECTOR3INT16,
-        VariantType::NumberSequence => &DEFAULT_NUMBERSEQUENCE,
-        VariantType::ColorSequence => &DEFAULT_COLORSEQUENCE,
-        VariantType::NumberRange => &DEFAULT_NUMBERRANGE,
-        VariantType::Rect => &DEFAULT_RECT,
-        VariantType::PhysicalProperties => &DEFAULT_PHYSICALPROPERTIES,
-        VariantType::Color3uint8 => &DEFAULT_COLOR3UINT8,
-        VariantType::Int64 => &DEFAULT_INT64,
-        VariantType::SharedString => &DEFAULT_SHAREDSTRING,
-        VariantType::OptionalCFrame => &DEFAULT_OPTIONALCFRAME,
-        VariantType::Tags => &DEFAULT_TAGS,
-        VariantType::ContentId => &DEFAULT_CONTENTID,
-        VariantType::Attributes => &DEFAULT_ATTRIBUTES,
-        VariantType::UniqueId => &DEFAULT_UNIQUEID,
-        VariantType::Font => &DEFAULT_FONT,
-        VariantType::MaterialColors => &DEFAULT_MATERIALCOLORS,
-        VariantType::SecurityCapabilities => &DEFAULT_SECURITYCAPABILITIES,
-        VariantType::Content => &DEFAULT_CONTENT,
-        VariantType::NetAssetRef => &DEFAULT_NETASSETREF,
-        _ => return None,
-    })
 }

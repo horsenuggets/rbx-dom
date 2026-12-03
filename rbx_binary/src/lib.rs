@@ -53,6 +53,7 @@ rbx_binary::to_writer(output, &dom, &[dom.root_ref()])?;
 
 #![deny(missing_docs)]
 
+mod asset_content_map;
 mod chunk;
 mod core;
 mod deserializer;
@@ -76,7 +77,7 @@ pub mod text_format {
 }
 
 pub use crate::{
-    deserializer::{Deserializer, Error as DecodeError},
+    deserializer::{DecodeLimits, Deserializer, Error as DecodeError},
     serializer::{CompressionType, Error as EncodeError, Serializer},
 };
 

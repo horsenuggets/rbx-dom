@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, convert::TryInto, io::Read};
+use std::{collections::VecDeque, convert::TryInto, io::Read, mem::size_of};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rbx_dom_weak::{
@@ -15,8 +15,9 @@ use rbx_dom_weak::{
 use rbx_reflection::{ClassDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase};
 
 use crate::{
+    asset_content_map::read_asset_content_map,
     chunk::Chunk,
-    core::{find_property_descriptors, RbxReadExt},
+    core::{check_count, find_property_descriptors, RbxReadExt},
     types::Type,
 };
 
@@ -28,6 +29,12 @@ pub(super) struct DeserializerState<'db, R> {
 
     /// The input data encoded as a binary model.
     input: R,
+
+    header: FileHeader,
+    total_bytes: usize,
+    materialization: MaterializationBudget,
+    parent_count: usize,
+    property_columns: HashSet<(u32, Ustr)>,
 
     /// The tree that instances should be written into. Eventually returned to
     /// the user.
@@ -62,6 +69,50 @@ pub(super) struct DeserializerState<'db, R> {
     unknown_type_ids: HashSet<u8>,
 }
 
+/// Cumulative logical allocation/work charges, not an allocator or RSS measurement.
+/// Never refund charges when a value is replaced or a temporary buffer is dropped.
+/// Payload copies are charged separately from expanded entries and shared-backed copies.
+struct MaterializationBudget {
+    limit: Option<usize>,
+    used: usize,
+}
+
+impl MaterializationBudget {
+    fn charge(&mut self, count: usize, width: usize) -> Result<(), InnerError> {
+        if let Some(limit) = self.limit {
+            self.used = count
+                .checked_mul(width)
+                .and_then(|bytes| self.used.checked_add(bytes))
+                .filter(|&total| total <= limit)
+                .ok_or(InnerError::LimitExceeded {
+                    resource: "aggregate materialization/work",
+                })?;
+        }
+        Ok(())
+    }
+
+    fn tags(&mut self, bytes: &[u8]) -> Result<(), InnerError> {
+        if self.limit.is_some() {
+            // Charge the scan and owned bytes before inspecting or copying shared data.
+            self.charge(bytes.len(), 1)?;
+            let entries = bytes
+                .split(|&byte| byte == 0)
+                .filter(|tag| !tag.is_empty())
+                .count();
+            self.charge(entries, size_of::<String>())?;
+        }
+        Ok(())
+    }
+
+    fn expanded_entries(&mut self, bytes: usize) -> Result<(), InnerError> {
+        // Embedded maps are decoded by their maintained readers. Each entry or
+        // keypoint consumes at least one input byte. Charging
+        // one full key/value cell per byte conservatively covers their expansion,
+        // including repeated keys and incremental arrays, without a second parser.
+        self.charge(bytes, size_of::<(String, Variant)>())
+    }
+}
+
 /// Represents a unique instance class. Binary models define all their instance
 /// types up front and give them a short u32 identifier.
 struct TypeInfo<'db> {
@@ -92,6 +143,9 @@ struct Instance {
 
     /// Document-defined IDs for the children of this instance.
     children: Vec<i32>,
+
+    /// Set exactly once by PRNT, including for roots.
+    has_parent: bool,
 }
 
 /// Properties may be serialized under different names or types than
@@ -213,19 +267,34 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         deserializer: &'db Deserializer<'db>,
         mut input: R,
     ) -> Result<Self, InnerError> {
-        let mut tree = WeakDom::new(InstanceBuilder::new("DataModel"));
-
         let header = FileHeader::decode(&mut input)?;
-
-        let type_infos = HashMap::with_capacity(header.num_types as usize);
-        let instance_key_by_ref = HashMap::with_capacity(1 + header.num_instances as usize);
-        let instances = Vec::with_capacity(1 + header.num_instances as usize);
-
-        tree.reserve(header.num_instances as usize);
+        if let Some(limits) = deserializer.limits {
+            if header.num_instances as usize > limits.max_instances
+                || header.num_types as usize > limits.max_instances
+            {
+                return Err(InnerError::LimitExceeded {
+                    resource: "header instance/type count",
+                });
+            }
+        }
+        // Header counts are claims, not allocation hints. Grow only as validated
+        // INST records arrive, and reserve DOM storage after graph validation.
+        let tree = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let type_infos = HashMap::new();
+        let instance_key_by_ref = HashMap::new();
+        let instances = Vec::new();
 
         Ok(DeserializerState {
             deserializer,
             input,
+            header,
+            total_bytes: 0,
+            materialization: MaterializationBudget {
+                limit: deserializer.limits.map(|limits| limits.max_total_bytes),
+                used: 0,
+            },
+            parent_count: 0,
+            property_columns: HashSet::new(),
             tree,
             metadata: HashMap::new(),
             shared_strings: Vec::new(),
@@ -238,13 +307,30 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     }
 
     pub(super) fn next_chunk(&mut self) -> Result<Chunk, InnerError> {
-        Ok(Chunk::decode(&mut self.input)?)
+        let chunk = Chunk::decode_with_limits(
+            &mut self.input,
+            self.deserializer.limits,
+            &mut self.total_bytes,
+        )?;
+        // Account for an input-backed owned buffer (including interleaved
+        // arrays) plus at most three UTF-8 replacement bytes per lossy input byte.
+        self.materialization.charge(chunk.data.len(), 1 + 3)?;
+        Ok(chunk)
+    }
+
+    fn check_consumed(&self, remaining: &[u8]) -> Result<(), InnerError> {
+        if self.deserializer.limits.is_some() && !remaining.is_empty() {
+            return Err(InnerError::MalformedFile("trailing chunk data"));
+        }
+        Ok(())
     }
 
     #[profiling::function]
     pub(super) fn decode_meta_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
         let len = chunk.read_le_u32()?;
-        self.metadata.reserve(len as usize);
+        check_count(len as usize, 8, chunk.len())?;
+        self.materialization
+            .charge(len as usize, size_of::<(String, String)>())?;
 
         for _ in 0..len {
             let key = chunk.read_string()?;
@@ -253,7 +339,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             self.metadata.insert(key, value);
         }
 
-        Ok(())
+        self.check_consumed(chunk)
     }
 
     #[profiling::function]
@@ -268,6 +354,9 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         }
 
         let num_entries = chunk.read_le_u32()?;
+        check_count(num_entries as usize, 20, chunk.len())?;
+        self.materialization
+            .charge(num_entries as usize, size_of::<SharedString>())?;
 
         for _ in 0..num_entries {
             chunk.read_exact(&mut [0; 16])?; // We don't do anything with the hash.
@@ -275,7 +364,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             self.shared_strings.push(SharedString::new(data));
         }
 
-        Ok(())
+        self.check_consumed(chunk)
     }
 
     #[profiling::function]
@@ -289,7 +378,38 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             "INST chunk (type ID {type_id}, type name {type_name}, format {object_format}, {number_instances} instances)",
         );
 
-        let referents = chunk.read_referent_array(number_instances as usize)?;
+        if object_format > 1 {
+            return Err(InnerError::MalformedFile("unknown INST object format"));
+        }
+        let number_instances = number_instances as usize;
+        check_count(number_instances, 4 + object_format as usize, chunk.len())?;
+        let end = self
+            .instances
+            .len()
+            .checked_add(number_instances)
+            .ok_or(InnerError::MalformedFile("instance count overflow"))?;
+        if end > self.header.num_instances as usize
+            || self.type_infos.len() >= self.header.num_types as usize
+        {
+            return Err(InnerError::MalformedFile(
+                "INST exceeds declared header counts",
+            ));
+        }
+        if let Some(limits) = self.deserializer.limits {
+            if end > limits.max_instances {
+                return Err(InnerError::LimitExceeded {
+                    resource: "instances",
+                });
+            }
+        }
+        let referents = chunk.read_referent_array(number_instances)?;
+        if object_format == 1 {
+            // Service markers follow the referent array.
+            chunk = &chunk[number_instances..];
+        }
+        if !chunk.is_empty() {
+            return Err(InnerError::MalformedFile("trailing INST data"));
+        }
 
         let (class_descriptor, prop_capacity) =
             if let Some(class) = self.deserializer.database.classes.get(type_name.as_str()) {
@@ -298,10 +418,32 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                 (None, 0)
             };
 
-        // TODO: Check object_format and check for service markers if it's 1?
-
+        // Check all default Name copies before the first builder interns the class
+        // name or allocates a copy. A small referent column can fan out a huge name.
+        self.materialization
+            .charge(number_instances, type_name.len())?;
+        self.materialization.charge(1, size_of::<TypeInfo>())?;
+        self.materialization.charge(
+            number_instances,
+            size_of::<Instance>()
+                + size_of::<(i32, InstanceKey)>()
+                + size_of::<rbx_dom_weak::Instance>()
+                + size_of::<(i32, usize)>()
+                + size_of::<(i32, Ref)>()
+                + size_of::<i32>(),
+        )?;
+        // Bounded decoding charges actual property entries below, rather than
+        // reserving reflection defaults that may never occur in the input.
+        let prop_capacity = if self.deserializer.limits.is_some() {
+            0
+        } else {
+            prop_capacity
+        };
         let start = self.instances.len();
         for (key, referent) in referents.enumerate() {
+            if referent == -1 {
+                return Err(InnerError::MalformedFile("INST declares the null referent"));
+            }
             let builder =
                 InstanceBuilder::with_property_capacity(type_name.as_str(), prop_capacity);
 
@@ -321,6 +463,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             self.instances.push(Instance {
                 builder,
                 children: Vec::new(),
+                has_parent: false,
             });
         }
         let end = self.instances.len();
@@ -365,12 +508,23 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         // that end immediately after the prop name, so we do the same.
         let binary_type_byte = match chunk.read_u8() {
             Ok(byte) => byte,
-            Err(_) => return Ok(()),
+            Err(_)
+                if self.deserializer.limits.is_none()
+                    && !self.deserializer.reject_unresolved_references =>
+            {
+                return Ok(())
+            }
+            Err(error) => return Err(error.into()),
         };
 
         let binary_type: Type = match binary_type_byte.try_into() {
             Ok(ty) => ty,
-            Err(_) => {
+            Err(error) => {
+                if self.deserializer.limits.is_some()
+                    || self.deserializer.reject_unresolved_references
+                {
+                    return Err(error.into());
+                }
                 if self.unknown_type_ids.insert(binary_type_byte) {
                     log::warn!(
                         "Unknown value type ID {byte:#04x} ({byte}) in Roblox \
@@ -392,11 +546,36 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             type_id
         );
 
+        if self.deserializer.limits.is_some() {
+            self.materialization.charge(1, size_of::<(u32, Ustr)>())?;
+            if !self
+                .property_columns
+                .insert((type_id, prop_name.as_str().into()))
+            {
+                return Err(InnerError::MalformedFile("duplicate PROP column"));
+            }
+        }
+        let instance_count = instances.len();
+        // Charge builder and final DOM cells for every entry, even aliases or
+        // repeated canonical names. Include temporary rotation and Content pool cells.
+        self.materialization.charge(
+            instance_count,
+            2 * size_of::<(Ustr, Variant)>()
+                + size_of::<Matrix3>()
+                + size_of::<String>()
+                + size_of::<i32>(),
+        )?;
         let instances = &mut self.instances[instances.start..instances.end];
 
         // The `Name` prop is special and is routed to a different spot for
         // rbx_dom_weak, so we handle it specially here.
         if prop_name == "Name" {
+            if binary_type != Type::String
+                && (self.deserializer.limits.is_some()
+                    || self.deserializer.reject_unresolved_references)
+            {
+                return Err(InnerError::MalformedFile("Name must use wire String type"));
+            }
             // TODO: If an instance is never assigned a name through this code
             // path, we should use the reflection database to figure out its
             // default name. This should be rare: effectively never!
@@ -419,7 +598,7 @@ This may cause unexpected or broken behavior in your final results if you rely o
                 instance.builder.set_name(value);
             }
 
-            return Ok(());
+            return self.check_consumed(chunk);
         }
 
         let property = if let Some(property) = find_canonical_property(
@@ -430,10 +609,31 @@ This may cause unexpected or broken behavior in your final results if you rely o
         ) {
             property
         } else {
+            if self.deserializer.limits.is_some()
+                || (self.deserializer.reject_unresolved_references
+                    && matches!(binary_type, Type::Ref | Type::Content))
+            {
+                return Err(InnerError::MalformedFile("unsupported skipped PROP column"));
+            }
             return Ok(());
         };
 
+        if let Some(PropertySerialization::Migrate(migration)) = property.migration {
+            // Migrations can allocate and clone owned results into multiple target
+            // columns. Reserve a conservative input-derived expansion allowance
+            // before invoking them, including their schema names and value cells.
+            let targets = migration.new_property_names();
+            for name in targets {
+                self.materialization.charge(instance_count, name.len())?;
+                self.materialization
+                    .charge(instance_count, 2 * size_of::<(Ustr, Variant)>())?;
+                self.materialization.expanded_entries(chunk.len())?;
+            }
+        }
         let canonical_type = property.ty;
+        if canonical_type == VariantType::AssetContentMap {
+            self.materialization.expanded_entries(chunk.len())?;
+        }
 
         match binary_type {
             Type::String => match canonical_type {
@@ -472,6 +672,7 @@ This may cause unexpected or broken behavior in your final results if you rely o
                 VariantType::Tags => {
                     for instance in instances {
                         let buffer = chunk.read_binary_string()?;
+                        self.materialization.tags(&buffer)?;
 
                         let value = Tags::decode(buffer.as_ref()).map_err(|_| {
                             InnerError::InvalidPropData {
@@ -488,10 +689,20 @@ This may cause unexpected or broken behavior in your final results if you rely o
                 VariantType::Attributes => {
                     for instance in instances {
                         let buffer = chunk.read_binary_string()?;
+                        self.materialization.expanded_entries(buffer.len())?;
 
-                        match Attributes::from_reader(buffer.as_slice()) {
+                        let mut reader = buffer.as_slice();
+                        match Attributes::from_reader(&mut reader) {
                             Ok(value) => {
+                                if self.deserializer.limits.is_some() && !reader.is_empty() {
+                                    return Err(InnerError::MalformedFile(
+                                        "trailing Attributes data",
+                                    ));
+                                }
                                 add_property(instance, &property, value.into());
+                            }
+                            Err(_) if self.deserializer.limits.is_some() => {
+                                return Err(InnerError::MalformedFile("invalid Attributes data"));
                             }
                             Err(err) => {
                                 log::warn!(
@@ -514,8 +725,14 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::MaterialColors => {
                     for instance in instances {
                         let buffer = chunk.read_binary_string()?;
+                        self.materialization.expanded_entries(buffer.len())?;
                         match MaterialColors::decode(&buffer) {
                             Ok(value) => add_property(instance, &property, value.into()),
+                            Err(_) if self.deserializer.limits.is_some() => {
+                                return Err(InnerError::MalformedFile(
+                                    "invalid MaterialColors data",
+                                ));
+                            }
                             Err(err) => {
                                 log::warn!(
                                     "Failed to parse MaterialColors on {} because {:?}; falling back to BinaryString.
@@ -856,6 +1073,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
             },
             Type::CFrame => match canonical_type {
                 VariantType::CFrame => {
+                    check_count(instances.len(), 1, chunk.len())?;
                     let mut rotations = Vec::with_capacity(instances.len());
 
                     for _ in 0..instances.len() {
@@ -935,8 +1153,12 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     let values = chunk.read_referent_array(instances.len())?;
 
                     for (value, instance) in values.zip(instances) {
-                        let rbx_value = if let Some(key) = self.instance_key_by_ref.get(&value) {
+                        let rbx_value = if value == -1 {
+                            Ref::none()
+                        } else if let Some(key) = self.instance_key_by_ref.get(&value) {
                             key.referent
+                        } else if self.deserializer.reject_unresolved_references {
+                            return Err(InnerError::UnresolvedReference { referent: value });
                         } else {
                             Ref::none()
                         };
@@ -1015,8 +1237,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
             Type::NumberSequence => match canonical_type {
                 VariantType::NumberSequence => {
                     for instance in instances {
-                        let keypoint_count = chunk.read_le_u32()?;
-                        let mut keypoints = Vec::with_capacity(keypoint_count as usize);
+                        let keypoint_count = chunk.read_le_u32()? as usize;
+                        check_count(keypoint_count, 12, chunk.len())?;
+                        let mut keypoints = Vec::with_capacity(keypoint_count);
 
                         for _ in 0..keypoint_count {
                             keypoints.push(NumberSequenceKeypoint::new(
@@ -1042,6 +1265,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::ColorSequence => {
                     for instance in instances {
                         let keypoint_count = chunk.read_le_u32()? as usize;
+                        check_count(keypoint_count, 20, chunk.len())?;
                         let mut keypoints = Vec::with_capacity(keypoint_count);
 
                         for _ in 0..keypoint_count {
@@ -1160,6 +1384,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
             Type::Color3uint8 => match canonical_type {
                 VariantType::Color3 => {
                     let len = instances.len();
+                    check_count(len, 3, chunk.len())?;
                     let mut r = vec![0; len];
                     let mut g = vec![0; len];
                     let mut b = vec![0; len];
@@ -1256,6 +1481,11 @@ rbx-dom may require changes to fully support this property. Please open an issue
                                 actual_value: format!("{value:?}"),
                             })?;
 
+                        self.materialization.tags(tags_shared_string.data())?;
+                        if property.migration.is_some() {
+                            self.materialization
+                                .expanded_entries(tags_shared_string.data().len())?;
+                        }
                         add_property(
                             instance,
                             &property,
@@ -1281,6 +1511,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
             },
             Type::OptionalCFrame => match canonical_type {
                 VariantType::OptionalCFrame => {
+                    check_count(instances.len(), 1, chunk.len())?;
                     let mut rotations = Vec::with_capacity(instances.len());
 
                     // Roblox writes a type marker for CFrame here that we don't
@@ -1422,30 +1653,66 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     let values = chunk.read_interleaved_i32_array(instances.len())?;
 
                     let uri_count = chunk.read_le_u32()? as usize;
+                    if uri_count > instances.len() {
+                        return Err(InnerError::MalformedFile(
+                            "Content URI count exceeds column length",
+                        ));
+                    }
+                    check_count(uri_count, 4, chunk.len())?;
                     let mut uris = VecDeque::with_capacity(uri_count);
                     for _ in 0..uri_count {
                         uris.push_front(chunk.read_string()?);
                     }
 
                     let object_count = chunk.read_le_u32()? as usize;
+                    if object_count > instances.len() {
+                        return Err(InnerError::MalformedFile(
+                            "Content object count exceeds column length",
+                        ));
+                    }
+                    check_count(object_count, 4, chunk.len())?;
                     let mut objects: VecDeque<i32> =
                         chunk.read_referent_array(object_count)?.collect();
 
-                    let external_count = chunk.read_le_u32().unwrap() as usize;
+                    let external_count = chunk.read_le_u32()? as usize;
+                    if external_count != 0
+                        && (self.deserializer.limits.is_some()
+                            || self.deserializer.reject_unresolved_references)
+                    {
+                        return Err(InnerError::MalformedFile(
+                            "unsupported Content external references",
+                        ));
+                    }
                     // We are advised by Roblox to just ignore this, as it's
                     // meant for internal use. If we want to use it in the
                     // future, it's a referent array.
-                    let mut bytes = vec![0; external_count * 4];
-                    chunk.read_to_end(&mut bytes)?;
+                    check_count(external_count, 4, chunk.len())?;
+                    let external_bytes = external_count * 4;
+                    chunk = &chunk[external_bytes..];
+                    if !chunk.is_empty() {
+                        return Err(InnerError::MalformedFile("trailing Content data"));
+                    }
 
                     for (ty, instance) in values.zip(instances) {
                         let value = match ty {
                             0 => Content::none(),
-                            1 => Content::from_uri(uris.pop_back().unwrap()),
+                            1 => Content::from_uri(
+                                uris.pop_back()
+                                    .ok_or(InnerError::MalformedFile("missing Content URI"))?,
+                            ),
                             2 => {
-                                let read_value = objects.pop_back().unwrap();
-                                if let Some(key) = self.instance_key_by_ref.get(&read_value) {
+                                let read_value = objects.pop_front().ok_or(
+                                    InnerError::MalformedFile("missing Content object reference"),
+                                )?;
+                                if read_value == -1 {
+                                    Content::none()
+                                } else if let Some(key) = self.instance_key_by_ref.get(&read_value)
+                                {
                                     Content::from_referent(key.referent)
+                                } else if self.deserializer.reject_unresolved_references {
+                                    return Err(InnerError::UnresolvedReference {
+                                        referent: read_value,
+                                    });
                                 } else {
                                     Content::none()
                                 }
@@ -1453,6 +1720,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
                             n => return Err(InnerError::BadContentType(n)),
                         };
                         add_property(instance, &property, value.into())
+                    }
+                    if !uris.is_empty() || !objects.is_empty() {
+                        return Err(InnerError::MalformedFile("unused Content entries"));
                     }
                 }
                 invalid_type => {
@@ -1464,9 +1734,27 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     });
                 }
             },
+            Type::AssetContentMap => match canonical_type {
+                VariantType::AssetContentMap => {
+                    for instance in instances {
+                        let value =
+                            read_asset_content_map(&mut chunk, self.deserializer.limits.is_some())?;
+
+                        add_property(instance, &property, value.into());
+                    }
+                }
+                invalid_type => {
+                    return Err(InnerError::PropTypeMismatch {
+                        type_name: type_name.to_string(),
+                        prop_name,
+                        valid_type_names: "AssetContentMap",
+                        actual_type_name: format!("{invalid_type:?}"),
+                    });
+                }
+            },
         }
 
-        Ok(())
+        self.check_consumed(chunk)
     }
 
     #[profiling::function]
@@ -1480,18 +1768,39 @@ rbx-dom may require changes to fully support this property. Please open an issue
             });
         }
 
-        let number_objects = chunk.read_le_u32()?;
+        let number_objects = chunk.read_le_u32()? as usize;
+        check_count(number_objects, 8, chunk.len())?;
+        if number_objects > self.instances.len().saturating_sub(self.parent_count) {
+            return Err(InnerError::MalformedFile("PRNT exceeds instance count"));
+        }
 
         log::trace!("PRNT chunk ({number_objects} instances)");
 
-        let subjects = chunk.read_referent_array(number_objects as usize)?;
-        let parents = chunk.read_referent_array(number_objects as usize)?;
+        let subjects = chunk.read_referent_array(number_objects)?;
+        let parents = chunk.read_referent_array(number_objects)?;
+        if !chunk.is_empty() {
+            return Err(InnerError::MalformedFile("trailing PRNT data"));
+        }
 
         for (id, parent_ref) in subjects.zip(parents) {
+            let subject_key = self
+                .instance_key_by_ref
+                .get(&id)
+                .ok_or(InnerError::MalformedFile("unknown PRNT subject"))?
+                .key;
+            if self.instances[subject_key].has_parent {
+                return Err(InnerError::MalformedFile("duplicate PRNT subject"));
+            }
+            self.instances[subject_key].has_parent = true;
+            self.parent_count += 1;
             if parent_ref == -1 {
                 self.root_instance_refs.push(id);
             } else {
-                let instance_key = self.instance_key_by_ref[&parent_ref].key;
+                let instance_key = self
+                    .instance_key_by_ref
+                    .get(&parent_ref)
+                    .ok_or(InnerError::MalformedFile("unknown PRNT parent"))?
+                    .key;
                 self.instances[instance_key].children.push(id);
             }
         }
@@ -1500,20 +1809,78 @@ rbx-dom may require changes to fully support this property. Please open an issue
     }
 
     #[profiling::function]
-    pub(super) fn decode_end_chunk(&mut self, _chunk: &[u8]) -> Result<(), InnerError> {
+    pub(super) fn decode_end_chunk(&mut self, chunk: &[u8]) -> Result<(), InnerError> {
         log::trace!("END chunk");
 
-        // We don't do any validation on the END chunk. There's no useful
-        // information for us here as it just signals that the file hasn't been
-        // truncated.
-
+        if self.deserializer.limits.is_some() {
+            if chunk != b"</roblox>" {
+                return Err(InnerError::MalformedFile("invalid END payload"));
+            }
+            // Read only one byte beyond END. Bounded decoding requires a complete
+            // document, not a prefix that conceals another document or chunk.
+            let mut remaining = [0];
+            loop {
+                match self.input.read(&mut remaining) {
+                    Ok(0) => break,
+                    Ok(_) => return Err(InnerError::MalformedFile("trailing input after END")),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         Ok(())
     }
 
     /// Combines together all the decoded information to build and emplace
     /// instances in our tree.
     #[profiling::function]
-    pub(super) fn finish(mut self) -> WeakDom {
+    pub(super) fn finish(mut self) -> Result<WeakDom, InnerError> {
+        if self.instances.len() != self.header.num_instances as usize
+            || self.type_infos.len() != self.header.num_types as usize
+        {
+            return Err(InnerError::MalformedFile(
+                "declared header counts do not match INST data",
+            ));
+        }
+        if self.parent_count != self.instances.len() {
+            return Err(InnerError::MalformedFile("incomplete PRNT coverage"));
+        }
+        // Every participant has exactly one parent. A traversal from all roots
+        // therefore visits each reachable node once; any unvisited participants
+        // necessarily form or descend from a cycle. Validate before DOM insertion.
+        let mut pending: VecDeque<_> = self
+            .root_instance_refs
+            .iter()
+            .map(|&referent| (referent, 1usize))
+            .collect();
+        let mut visited = 0;
+        while let Some((referent, depth)) = pending.pop_front() {
+            if let Some(limits) = self.deserializer.limits {
+                if depth > limits.max_depth {
+                    return Err(InnerError::LimitExceeded {
+                        resource: "instance depth",
+                    });
+                }
+            }
+            let key = self
+                .instance_key_by_ref
+                .get(&referent)
+                .ok_or(InnerError::MalformedFile("unknown graph participant"))?
+                .key;
+            visited += 1;
+            let next_depth = depth
+                .checked_add(1)
+                .ok_or(InnerError::MalformedFile("instance depth overflow"))?;
+            for &child in &self.instances[key].children {
+                pending.push_back((child, next_depth));
+            }
+        }
+        if visited != self.instances.len() {
+            return Err(InnerError::MalformedFile(
+                "cyclic or unreachable parent graph",
+            ));
+        }
+        self.tree.reserve(self.instances.len());
         log::trace!("Constructing tree from deserialized data");
 
         // Track all the instances we need to construct. Order of construction
@@ -1536,10 +1903,15 @@ rbx-dom may require changes to fully support this property. Please open an issue
             // We need to drain the instances Vec in a random order without
             // disturbing the indices. Replace each instance with an impostor!
             // We guarantee this is done once by removing the key from `instance_key_by_ref`.
-            let instance_key = self.instance_key_by_ref.remove(&referent).unwrap().key;
+            let instance_key = self
+                .instance_key_by_ref
+                .remove(&referent)
+                .ok_or(InnerError::MalformedFile("duplicate graph participant"))?
+                .key;
             let impostor = Instance {
                 builder: InstanceBuilder::new(empty_ustr),
                 children: Vec::new(),
+                has_parent: false,
             };
             let instance = core::mem::replace(&mut self.instances[instance_key], impostor);
             let id = self.tree.insert(parent_ref, instance.builder);
@@ -1549,6 +1921,38 @@ rbx-dom may require changes to fully support this property. Please open an issue
             }
         }
 
-        self.tree
+        Ok(self.tree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chunk::ChunkBuilder, core::RbxWriteExt, CompressionType, DecodeLimits};
+
+    #[test]
+    fn default_name_fanout_is_rejected_before_building_any_instance() {
+        let options = Deserializer::new().limits(DecodeLimits {
+            max_instances: 1023,
+            max_depth: 64,
+            max_chunk_bytes: 64 * 1024,
+            max_total_bytes: 64 * 1024,
+        });
+        let header = super::super::tests::header(1, 1023);
+        let mut state = DeserializerState::new(&options, header.as_slice()).unwrap();
+        let mut inst = ChunkBuilder::new(b"INST", CompressionType::None);
+        inst.write_le_u32(0).unwrap();
+        inst.write_string(&"x".repeat(4096)).unwrap();
+        inst.write_u8(0).unwrap();
+        inst.write_le_u32(1023).unwrap();
+        inst.write_referent_array(0..1023).unwrap();
+        let mut bytes = Vec::new();
+        inst.dump(&mut bytes).unwrap();
+        assert!(bytes.len() < options.limits.unwrap().max_total_bytes);
+        let error = state.decode_inst_chunk(&bytes[16..]).unwrap_err();
+        assert!(error.to_string().contains("aggregate materialization/work"));
+        assert!(state.instances.is_empty());
+        assert!(state.instance_key_by_ref.is_empty());
+        assert!(state.type_infos.is_empty());
     }
 }

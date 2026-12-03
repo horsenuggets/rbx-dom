@@ -48,8 +48,6 @@ expression: "DomViewer::new().view_children(&roundtrip)"
       UniqueId: "00000000000000000000000000000000"
     IKControlConstraintSupport:
       Enum: 0
-    ImprovedAnimationConstraint:
-      Enum: 0
     ImprovedPhysicsReplication:
       Enum: 0
     LayeredClothingCacheOptimizations:
@@ -102,14 +100,10 @@ expression: "DomViewer::new().view_children(&roundtrip)"
       Enum: 0
     PlayerScriptsUseInputActionSystem:
       Enum: 0
-    PrimalPhysicsSolver:
-      Enum: 0
     PrimaryPart: "null"
     RejectCharacterDeletions:
       Enum: 0
     RenderingCacheOptimizations:
-      Enum: 0
-    ReplicateInstanceDestroySetting:
       Enum: 0
     Retargeting:
       Enum: 0
@@ -1540,8 +1534,6 @@ expression: "DomViewer::new().view_children(&roundtrip)"
       Bool: true
     CreateDefaultTextChannels:
       Bool: true
-    EnableProtectedChat:
-      Enum: 0
     HasSeenDeprecationDialog:
       Bool: false
     HistoryId:
@@ -2171,50 +2163,10 @@ expression: "DomViewer::new().view_children(&roundtrip)"
       Enum: 0
     EnableMouseLockOption:
       Bool: true
-    GameSettingsAssetIDFace:
-      Int64: 0
-    GameSettingsAssetIDHead:
-      Int64: 0
-    GameSettingsAssetIDLeftArm:
-      Int64: 0
-    GameSettingsAssetIDLeftLeg:
-      Int64: 0
-    GameSettingsAssetIDPants:
-      Int64: 0
-    GameSettingsAssetIDRightArm:
-      Int64: 0
-    GameSettingsAssetIDRightLeg:
-      Int64: 0
-    GameSettingsAssetIDShirt:
-      Int64: 0
-    GameSettingsAssetIDTeeShirt:
-      Int64: 0
-    GameSettingsAssetIDTorso:
-      Int64: 0
     GameSettingsAvatar:
       Enum: 1
     GameSettingsR15Collision:
       Enum: 0
-    GameSettingsScaleRangeBodyType:
-      NumberRange:
-        - 0
-        - 1
-    GameSettingsScaleRangeHead:
-      NumberRange:
-        - 0.95
-        - 1
-    GameSettingsScaleRangeHeight:
-      NumberRange:
-        - 0.9
-        - 1.05
-    GameSettingsScaleRangeProportion:
-      NumberRange:
-        - 0
-        - 1
-    GameSettingsScaleRangeWidth:
-      NumberRange:
-        - 0.7
-        - 1
     HealthDisplayDistance:
       Float32: 100
     HistoryId:
@@ -2761,8 +2713,6 @@ expression: "DomViewer::new().view_children(&roundtrip)"
               Enum: 0
             HistoryId:
               UniqueId: "00000000000000000000000000000000"
-            HitAndTouchDetectionMode:
-              Enum: 0
             LegacyCollisionMode:
               Enum: 1
             Sandboxed:
@@ -2776,6 +2726,8 @@ expression: "DomViewer::new().view_children(&roundtrip)"
               Int64: -1
             Tags:
               Tags: []
+            TouchAndQueryDetectionMode:
+              Enum: 0
             UniqueId:
               UniqueId: 7edfffb096708e650a5620f100000e02
           children: []
@@ -2808,8 +2760,6 @@ expression: "DomViewer::new().view_children(&roundtrip)"
             EnableSitting:
               Bool: true
             EnableSprinting:
-              Bool: true
-            EnableStrafing:
               Bool: true
             EnableSwimming:
               Bool: true

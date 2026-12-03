@@ -16,12 +16,15 @@ pub struct ReadInterleavedBufferIter<const N: usize> {
     len: usize,
 }
 
-impl<const N: usize> ReadInterleavedBufferIter<N> {
-    fn new(len: usize) -> Self {
-        let index = 0;
-        let buffer = vec![0; len * N];
-        Self { buffer, index, len }
+/// Rejects a count that cannot fit in the remaining chunk before reserving memory.
+pub(crate) fn check_count(count: usize, width: usize, remaining: usize) -> io::Result<()> {
+    if width == 0 || count > remaining / width {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Declared count exceeds remaining chunk data",
+        ));
     }
+    Ok(())
 }
 
 impl<const N: usize> Iterator for ReadInterleavedBufferIter<N> {
@@ -101,22 +104,29 @@ pub trait RbxReadExt: Read {
     /// makes a semantic differentiation between strings and binary buffers,
     /// which makes it more strict than Roblox but more likely to be correct.
     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
-        let length = self.read_le_u32()?;
-
-        let mut value = Vec::with_capacity(length as usize);
-        self.take(length as u64).read_to_end(&mut value)?;
-
-        Ok(value)
+        let length = self.read_le_u32()? as usize;
+        self.read_exact_bytes(length)
     }
 
     /// Read a UTF-8 encoded string encoded how Roblox model files encode
     /// strings. This function isn't always appropriate because Roblox's formats
     /// generally aren't dilligent about data being valid Unicode.
     fn read_string(&mut self) -> io::Result<String> {
-        let length = self.read_le_u32()?;
-        let mut value = String::with_capacity(length as usize);
-        self.take(length as u64).read_to_string(&mut value)?;
+        String::from_utf8(self.read_binary_string()?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
 
+    /// Reads exactly `length` bytes, growing only as bytes actually arrive.
+    /// A truncated length prefix must not trigger a declared-length allocation.
+    fn read_exact_bytes(&mut self, length: usize) -> io::Result<Vec<u8>> {
+        let mut value = Vec::new();
+        self.take(length as u64).read_to_end(&mut value)?;
+        if value.len() != length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Truncated binary data",
+            ));
+        }
         Ok(value)
     }
 
@@ -125,14 +135,23 @@ pub trait RbxReadExt: Read {
     }
 
     /// Create an iterator that reads chunks of N interleaved bytes.
-    /// This function allocates `N * len` bytes before reading.
+    /// Storage grows with the bytes read, never with an unchecked declared count.
     fn read_interleaved_bytes<const N: usize>(
         &mut self,
         len: usize,
     ) -> io::Result<ReadInterleavedBufferIter<N>> {
-        let mut it = ReadInterleavedBufferIter::new(len);
-        self.read_exact(&mut it.buffer)?;
-        Ok(it)
+        let byte_len = len.checked_mul(N).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Interleaved byte count overflow",
+            )
+        })?;
+        let buffer = self.read_exact_bytes(byte_len)?;
+        Ok(ReadInterleavedBufferIter {
+            buffer,
+            index: 0,
+            len,
+        })
     }
 
     /// Creates an iterator of `len` big-endian i32 values.
@@ -177,11 +196,11 @@ pub trait RbxReadExt: Read {
         &mut self,
         len: usize,
     ) -> io::Result<impl Iterator<Item = i32> + use<Self>> {
-        let mut last = 0;
+        let mut last: i32 = 0;
         Ok(self
             .read_interleaved_i32_array(len)?
             .map(move |mut referent| {
-                referent += last;
+                referent = referent.wrapping_add(last);
                 last = referent;
                 referent
             }))

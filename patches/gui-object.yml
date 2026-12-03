@@ -1,0 +1,8 @@
+# Retain authored historical wire data. This is not proof that current Studio
+# loads or saves InputSink. Absent values remain unknown; this grants no read,
+# write, or capture permission and changes no Source or default policy.
+Change:
+  GuiObject:
+    InputSink:
+      Serialization:
+        Type: Serializes
