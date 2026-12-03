@@ -164,6 +164,52 @@ mod test {
     use super::*;
 
     #[test]
+    fn capture_evidence_supports_legacy_and_current_messagepack() {
+        use std::collections::HashMap;
+
+        use rbx_reflection::{
+            DefaultCaptureStatus, DefaultPropertyEvidence, DefaultUnavailableReason,
+        };
+
+        let legacy = (
+            "Legacy",
+            Vec::<&str>::new(),
+            Option::<&str>::None,
+            HashMap::<&str, ()>::new(),
+            HashMap::<&str, ()>::new(),
+        );
+        let encoded = rmp_serde::to_vec(&legacy).unwrap();
+        let decoded: ClassDescriptor<'_> = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.default_capture, DefaultCaptureStatus::Unrecorded);
+        assert!(decoded.policy_default_properties.is_empty());
+        assert!(matches!(
+            decoded.concrete_default("Value"),
+            DefaultPropertyEvidence::Unknown(DefaultUnavailableReason::UnrecordedCapture)
+        ));
+
+        let mut class = get_bundled().classes["Part"].clone();
+        class.default_capture = DefaultCaptureStatus::Captured;
+        assert!(class.default_properties.contains_key("Transparency"));
+        class.policy_default_properties.insert("Transparency");
+        for encoded in [
+            rmp_serde::to_vec(&class).unwrap(),
+            rmp_serde::to_vec_named(&class).unwrap(),
+        ] {
+            let decoded: ClassDescriptor<'_> = rmp_serde::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.default_capture, DefaultCaptureStatus::Captured);
+            assert_eq!(
+                decoded.policy_default_properties,
+                class.policy_default_properties
+            );
+            assert_eq!(decoded.default_properties, class.default_properties);
+            assert!(matches!(
+                decoded.concrete_default("Transparency"),
+                DefaultPropertyEvidence::Policy(_)
+            ));
+        }
+    }
+
+    #[test]
     fn bundled() {
         let _database = get_bundled();
     }

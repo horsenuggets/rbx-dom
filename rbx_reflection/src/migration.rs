@@ -75,6 +75,7 @@ pub enum MigrationOperation {
     ContentIdToContent,
     CornerRadiusToCornerRadii,
     Int64ToContent,
+    EnumToEnum,
 }
 
 impl PropertyMigration<'_> {
@@ -250,6 +251,17 @@ impl PropertyMigration<'_> {
                     Err(MigrationError::InvalidTypeForMigration {
                         migration: MigrationOperation::Int64ToContent,
                         expected: "Int64",
+                        actual: input.clone(),
+                    })
+                }
+            }
+            MigrationOperation::EnumToEnum => {
+                if let Variant::Enum(_) = input {
+                    Ok(input.clone())
+                } else {
+                    Err(MigrationError::InvalidTypeForMigration {
+                        migration: MigrationOperation::EnumToEnum,
+                        expected: "Enum",
                         actual: input.clone(),
                     })
                 }

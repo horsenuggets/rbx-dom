@@ -1,6 +1,7 @@
 use std::io;
 
 use rbx_dom_weak::types::Ref;
+use rbx_reflection::DefaultUnavailableReason;
 use thiserror::Error;
 
 /// Represents an error that occurred during serialization.
@@ -55,6 +56,17 @@ pub(super) enum InnerError {
         type_name: String,
         prop_name: String,
         prop_type: String,
+    },
+
+    #[error(
+        "Cannot synthesize missing property {type_name}.{prop_name} on instance \
+        {instance_full_name} because {reason}."
+    )]
+    MissingDefault {
+        type_name: String,
+        prop_name: String,
+        instance_full_name: String,
+        reason: DefaultUnavailableReason,
     },
 
     #[error("The instance with referent {referent:?} was not present in the dom.")]

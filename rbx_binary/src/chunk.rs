@@ -6,6 +6,7 @@ use std::{
 
 use crate::{
     core::{RbxReadExt, RbxWriteExt},
+    deserializer::DecodeLimits,
     serializer::CompressionType,
 };
 
@@ -20,34 +21,68 @@ pub struct Chunk {
 
 impl Chunk {
     /// Reads and decodes a `Chunk` from the given reader.
-    pub fn decode<R: Read>(mut reader: R) -> io::Result<Chunk> {
+    #[cfg(any(test, feature = "unstable_text_format"))]
+    pub fn decode<R: Read>(reader: R) -> io::Result<Chunk> {
+        Self::decode_with_limits(reader, None, &mut 0)
+    }
+
+    pub(crate) fn decode_with_limits<R: Read>(
+        mut reader: R,
+        limits: Option<DecodeLimits>,
+        total_bytes: &mut usize,
+    ) -> io::Result<Chunk> {
         let header = decode_chunk_header(&mut reader)?;
+        let len = header.len as usize;
+        let compressed_len = header.compressed_len as usize;
+        let next_total = total_bytes.checked_add(len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Total decoded byte count overflow",
+            )
+        })?;
+
+        if let Some(limits) = limits {
+            if len > limits.max_chunk_bytes || compressed_len > limits.max_chunk_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Decode chunk byte limit exceeded",
+                ));
+            }
+            if next_total > limits.max_total_bytes || compressed_len > limits.max_total_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Decode total byte limit exceeded",
+                ));
+            }
+        }
 
         log::trace!("{header}");
 
-        let data = if header.compressed_len == 0 {
-            log::trace!("No compression");
-            let mut data = Vec::with_capacity(header.len as usize);
-            reader.take(header.len as u64).read_to_end(&mut data)?;
-            data
+        let data = if compressed_len == 0 {
+            reader.read_exact_bytes(len)?
         } else {
-            let mut compressed_data = Vec::with_capacity(header.compressed_len as usize);
-            reader
-                .take(header.compressed_len as u64)
-                .read_to_end(&mut compressed_data)?;
-
-            if &compressed_data[0..4] == ZSTD_MAGIC_NUMBER {
-                log::trace!("ZSTD compression");
-                zstd::bulk::decompress(&compressed_data, header.len as usize)?
+            let compressed_data = reader.read_exact_bytes(compressed_len)?;
+            // Decompress into a fixed, fallibly allocated output. Neither codec
+            // may grow the output beyond the validated declared length.
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).map_err(io::Error::other)?;
+            data.resize(len, 0);
+            let written = if compressed_data.starts_with(ZSTD_MAGIC_NUMBER) {
+                zstd::bulk::decompress_to_buffer(&compressed_data, data.as_mut_slice())?
             } else {
-                log::trace!("LZ4 compression");
-                lz4_flex::block::decompress(&compressed_data, header.len as usize)
+                lz4_flex::block::decompress_into(&compressed_data, &mut data)
                     .map_err(io::Error::other)?
+            };
+            if written != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Decompressed chunk length mismatch",
+                ));
             }
+            data
         };
 
-        assert_eq!(data.len(), header.len as usize);
-
+        *total_bytes = next_total;
         Ok(Chunk {
             name: header.name,
             data,
@@ -175,10 +210,10 @@ fn decode_chunk_header<R: Read>(source: &mut R) -> io::Result<ChunkHeader> {
     let reserved = source.read_le_u32()?;
 
     if reserved != 0 {
-        panic!(
-            "Chunk reserved space was not zero, it was {}. This chunk may be malformed.",
-            reserved
-        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Chunk reserved space was not zero",
+        ));
     }
 
     Ok(ChunkHeader {
@@ -187,4 +222,97 @@ fn decode_chunk_header<R: Read>(source: &mut R) -> io::Result<ChunkHeader> {
         len,
         reserved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> DecodeLimits {
+        DecodeLimits {
+            max_instances: 0,
+            max_depth: 0,
+            max_chunk_bytes: 64,
+            max_total_bytes: 96,
+        }
+    }
+
+    fn encoded(compression: CompressionType, data: &[u8]) -> Vec<u8> {
+        let mut chunk = ChunkBuilder::new(b"TEST", compression);
+        chunk.write_all(data).unwrap();
+        let mut file = Vec::new();
+        chunk.dump(&mut file).unwrap();
+        file
+    }
+
+    #[test]
+    fn chunk_limits_precede_payload_reads_and_track_total_output() {
+        for compression in [
+            CompressionType::None,
+            CompressionType::Lz4,
+            CompressionType::Zstd,
+        ] {
+            let bytes = encoded(compression, &[7; 48]);
+            let mut total = 0;
+            assert_eq!(
+                Chunk::decode_with_limits(bytes.as_slice(), Some(limits()), &mut total)
+                    .unwrap()
+                    .data,
+                [7; 48]
+            );
+            assert_eq!(total, 48);
+            Chunk::decode_with_limits(bytes.as_slice(), Some(limits()), &mut total).unwrap();
+            assert_eq!(total, 96);
+            assert!(
+                Chunk::decode_with_limits(bytes.as_slice(), Some(limits()), &mut total)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("total byte limit")
+            );
+            assert_eq!(total, 96);
+        }
+        for (compressed, decoded) in [(0u32, u32::MAX), (u32::MAX, 1)] {
+            let mut bytes = b"TEST".to_vec();
+            bytes.write_le_u32(compressed).unwrap();
+            bytes.write_le_u32(decoded).unwrap();
+            bytes.write_le_u32(0).unwrap();
+            assert!(
+                Chunk::decode_with_limits(bytes.as_slice(), Some(limits()), &mut 0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("chunk byte limit")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_chunks_return_errors_without_panics() {
+        for compression in [
+            CompressionType::None,
+            CompressionType::Lz4,
+            CompressionType::Zstd,
+        ] {
+            let bytes = encoded(compression, &[7; 32]);
+            assert!(Chunk::decode(&bytes[..bytes.len() - 1]).is_err());
+            for len in [1u32, 33] {
+                let mut malformed = bytes.clone();
+                malformed[8..12].copy_from_slice(&len.to_le_bytes());
+                if matches!(compression, CompressionType::None) && len == 1 {
+                    continue; // An uncompressed stream has no independent length marker.
+                }
+                assert!(Chunk::decode(malformed.as_slice()).is_err());
+            }
+        }
+        let mut bytes = encoded(CompressionType::None, &[]);
+        bytes[12] = 1;
+        assert!(Chunk::decode(bytes.as_slice()).is_err());
+        for short_len in 1..4u32 {
+            let mut bytes = b"TEST".to_vec();
+            bytes.write_le_u32(short_len).unwrap();
+            bytes.write_le_u32(16).unwrap();
+            bytes.write_le_u32(0).unwrap();
+            bytes.extend(vec![0xff; short_len as usize]);
+            assert!(Chunk::decode(bytes.as_slice()).is_err());
+        }
+    }
 }

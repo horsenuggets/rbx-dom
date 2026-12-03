@@ -3,11 +3,18 @@ mod cli;
 mod defaults;
 mod patches;
 
+use std::process::ExitCode;
+
 use clap::Parser;
 
 use crate::cli::Args;
 
-fn main() {
+fn main() -> ExitCode {
+    if let Err(err) = cli::install_cancellation_handler() {
+        eprintln!("Error installing cancellation handler. {err:?}");
+        return ExitCode::FAILURE;
+    }
+
     let args = Args::parse();
 
     let log_env = env_logger::Env::default().default_filter_or("info");
@@ -18,7 +25,9 @@ fn main() {
         .init();
 
     if let Err(err) = args.run() {
-        eprintln!("Error: {err:?}");
-        std::process::exit(1);
+        eprintln!("Error. {err:?}");
+        return ExitCode::FAILURE;
     }
+
+    ExitCode::SUCCESS
 }

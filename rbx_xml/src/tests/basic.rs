@@ -9,6 +9,36 @@ use rbx_dom_weak::types::{
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 
 #[test]
+fn instance_limits_bound_decoding_before_recursive_population() {
+    let document = "<roblox version=\"4\"><Item class=\"Folder\"><Item class=\"Folder\"/></Item><Item class=\"Folder\"/></roblox>";
+    assert!(crate::from_str_default(document).is_ok());
+    assert!(crate::from_reader(
+        document.as_bytes(),
+        crate::DecodeOptions::new().instance_limits(3, 2)
+    )
+    .is_ok());
+    for options in [
+        crate::DecodeOptions::new().instance_limits(2, 2),
+        crate::DecodeOptions::new().instance_limits(3, 1),
+        crate::DecodeOptions::new().instance_limits(0, 2),
+    ] {
+        let error = crate::from_reader(document.as_bytes(), options).unwrap_err();
+        assert!(error.to_string().contains("count or depth limit"));
+    }
+    let deep = format!(
+        "<roblox version=\"4\">{}{}</roblox>",
+        "<Item class=\"Folder\">".repeat(256),
+        "</Item>".repeat(256)
+    );
+    let error = crate::from_reader(
+        deep.as_bytes(),
+        crate::DecodeOptions::new().instance_limits(1023, 64),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("count or depth limit"));
+}
+
+#[test]
 fn with_bool() {
     let _ = env_logger::try_init();
 
@@ -33,6 +63,58 @@ fn with_bool() {
         child.properties.get(&"Value".into()),
         Some(&Variant::Bool(true))
     );
+}
+
+#[test]
+fn unresolved_reference_rejection_uses_decoded_targets() {
+    for (external, skipped_property, trailing_root) in [
+        ("", "", ""),
+        (
+            "<External><Item class=\"Folder\" referent=\"ghost\"/></External>",
+            "",
+            "",
+        ),
+        (
+            "",
+            "<Unknown name=\"Skipped\"><Item class=\"Folder\" referent=\"ghost\"/></Unknown>",
+            "",
+        ),
+        (
+            "",
+            "",
+            "<roblox version=\"4\"><Item class=\"Folder\" referent=\"ghost\"/></roblox>",
+        ),
+    ] {
+        let document = format!("<roblox version=\"4\">{external}<Item class=\"ObjectValue\"><Properties>{skipped_property}<Ref name=\"Value\">ghost</Ref></Properties></Item></roblox>{trailing_root}");
+        let ordinary = crate::from_str_default(&document).unwrap();
+        let instance = ordinary.get_by_ref(ordinary.root().children()[0]).unwrap();
+        assert!(
+            matches!(instance.properties.get(&ustr("Value")), Some(Variant::Ref(value)) if value.is_none())
+        );
+        let error = crate::from_str(
+            &document,
+            crate::DecodeOptions::new().reject_unresolved_references(true),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unresolved reference \"ghost\""));
+    }
+}
+
+#[test]
+fn strict_references_preserve_explicit_null_and_forward_references() {
+    let document = "<roblox version=\"4\"><Item class=\"ObjectValue\" referent=\"source\"><Properties><Ref name=\"Value\">target</Ref></Properties></Item><Item class=\"ObjectValue\" referent=\"target\"><Properties><Ref name=\"Value\">null</Ref></Properties></Item></roblox>";
+    let tree = crate::from_str(
+        document,
+        crate::DecodeOptions::new().reject_unresolved_references(true),
+    )
+    .unwrap();
+    let source = tree.get_by_ref(tree.root().children()[0]).unwrap();
+    let target = tree.get_by_ref(tree.root().children()[1]).unwrap();
+    assert_eq!(
+        source.properties[&ustr("Value")],
+        Variant::Ref(target.referent())
+    );
+    assert!(matches!(&target.properties[&ustr("Value")], Variant::Ref(value) if value.is_none()));
 }
 
 #[test]
@@ -68,6 +150,23 @@ fn write_empty_tags() {
 
     let part = InstanceBuilder::new("Part").with_property("Tags", Tags::new());
     let dom = WeakDom::new(part);
+
+    let mut encoded = Vec::new();
+    crate::to_writer_default(&mut encoded, &dom, &[dom.root_ref()]).unwrap();
+    insta::assert_snapshot!(std::str::from_utf8(&encoded).unwrap());
+}
+
+/// Roblox requires that an empty `PropertiesSerialize` (StyleRule.Properties)
+/// still writes its attribute count. An empty Attributes value normally
+/// serializes to nothing, so the serializer must write a `0` count (base64
+/// `AAAAAA==`) in its place. See https://github.com/rojo-rbx/rbx-dom/issues/639.
+#[test]
+fn write_empty_properties_serialize() {
+    let _ = env_logger::try_init();
+
+    let style_rule =
+        InstanceBuilder::new("StyleRule").with_property("Properties", Attributes::new());
+    let dom = WeakDom::new(style_rule);
 
     let mut encoded = Vec::new();
     crate::to_writer_default(&mut encoded, &dom, &[dom.root_ref()]).unwrap();
@@ -323,6 +422,142 @@ fn number_widening() {
         float_value.properties.get(&"Value".into()),
         Some(&Variant::Float64(1337.0))
     );
+}
+
+#[test]
+fn historical_input_sink_roundtrips_without_defaulting_absent_values() {
+    let bundled_database = rbx_reflection_database::get().unwrap();
+    let document = r#"<roblox version="4">
+        <Item class="Frame"><Properties><token name="InputSink">100</token></Properties></Item>
+        <Item class="TextLabel"><Properties/></Item>
+    </roblox>"#;
+    let tree = crate::from_str(
+        document,
+        crate::DecodeOptions::new().reflection_database(bundled_database),
+    )
+    .unwrap();
+    let mut encoded = Vec::new();
+    crate::to_writer(
+        &mut encoded,
+        &tree,
+        tree.root().children(),
+        crate::EncodeOptions::new().reflection_database(bundled_database),
+    )
+    .unwrap();
+    let decoded = crate::from_reader(
+        encoded.as_slice(),
+        crate::DecodeOptions::new().reflection_database(bundled_database),
+    )
+    .unwrap();
+    for dom in [&tree, &decoded] {
+        let frame = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(
+            frame.properties.get(&ustr("InputSink")),
+            Some(&Enum::from_u32(100).into())
+        );
+        let label = dom.get_by_ref(dom.root().children()[1]).unwrap();
+        assert!(!label.properties.contains_key(&ustr("InputSink")));
+    }
+}
+
+#[test]
+fn historical_collision_mode_migrates_with_explicit_target_precedence() {
+    let bundled_database = rbx_reflection_database::get().unwrap();
+    let source = r#"<token name="HitAndTouchDetectionMode">2</token>"#;
+    let target = r#"<token name="TouchAndQueryDetectionMode">1</token>"#;
+    for (properties, expected) in [
+        (source.to_owned(), 2),
+        (format!("{source}{target}"), 1),
+        (format!("{target}{source}"), 1),
+    ] {
+        let document = format!(
+            r#"<roblox version="4"><Item class="AvatarCollisionRules"><Properties>{properties}</Properties></Item></roblox>"#
+        );
+        let decoded = crate::from_str(
+            &document,
+            crate::DecodeOptions::new().reflection_database(bundled_database),
+        )
+        .unwrap();
+        let rules = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(
+            rules.properties.get(&ustr("TouchAndQueryDetectionMode")),
+            Some(&Enum::from_u32(expected).into())
+        );
+        assert!(!rules
+            .properties
+            .contains_key(&ustr("HitAndTouchDetectionMode")));
+
+        let mut builder = InstanceBuilder::new("AvatarCollisionRules")
+            .with_property("HitAndTouchDetectionMode", Enum::from_u32(2));
+        if expected == 1 {
+            builder = builder.with_property("TouchAndQueryDetectionMode", Enum::from_u32(1));
+        }
+        let tree = WeakDom::new(InstanceBuilder::new("Folder").with_child(builder));
+        // Test the writer on both unmigrated input and the reader's migrated DOM.
+        for input in [&tree, &decoded] {
+            let mut encoded = Vec::new();
+            crate::to_writer(
+                &mut encoded,
+                input,
+                input.root().children(),
+                crate::EncodeOptions::new().reflection_database(bundled_database),
+            )
+            .unwrap();
+            // NoReflection makes the assertion independent of reader migration.
+            let written = crate::from_reader(
+                encoded.as_slice(),
+                crate::DecodeOptions::new()
+                    .property_behavior(crate::DecodePropertyBehavior::NoReflection),
+            )
+            .unwrap();
+            let rules = written.get_by_ref(written.root().children()[0]).unwrap();
+            assert_eq!(
+                rules.properties.get(&ustr("TouchAndQueryDetectionMode")),
+                Some(&Enum::from_u32(expected).into())
+            );
+            assert!(!rules
+                .properties
+                .contains_key(&ustr("HitAndTouchDetectionMode")));
+        }
+    }
+}
+
+#[test]
+fn historical_unknown_int64_requires_read_unknown_and_write_unknown() {
+    let document = r#"<roblox version="4"><Item class="StarterPlayer"><Properties>
+        <int64 name="GameSettingsAssetIDHead">9007199254740993</int64>
+    </Properties></Item></roblox>"#;
+    let ignored = crate::from_str_default(document).unwrap();
+    let player = ignored.get_by_ref(ignored.root().children()[0]).unwrap();
+    assert!(!player
+        .properties
+        .contains_key(&ustr("GameSettingsAssetIDHead")));
+
+    let tree = crate::from_str(
+        document,
+        crate::DecodeOptions::new().property_behavior(crate::DecodePropertyBehavior::ReadUnknown),
+    )
+    .unwrap();
+    let mut encoded = Vec::new();
+    crate::to_writer(
+        &mut encoded,
+        &tree,
+        tree.root().children(),
+        crate::EncodeOptions::new().property_behavior(crate::EncodePropertyBehavior::WriteUnknown),
+    )
+    .unwrap();
+    let decoded = crate::from_reader(
+        encoded.as_slice(),
+        crate::DecodeOptions::new().property_behavior(crate::DecodePropertyBehavior::ReadUnknown),
+    )
+    .unwrap();
+    for dom in [&tree, &decoded] {
+        let player = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(
+            player.properties.get(&ustr("GameSettingsAssetIDHead")),
+            Some(&Variant::Int64(9_007_199_254_740_993))
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,11 @@
+# FullAPI names TouchAndQueryDetectionMode as the preferred descriptor. Both enums
+# use UseParts=0, UseCollider=1, and UseHitbox=2, with Enum wire values. Migrate
+# retains authored historical data while giving an explicit target precedence.
+# No default is synthesized, and unknown numeric enum values remain intact.
+Change:
+  AvatarCollisionRules:
+    HitAndTouchDetectionMode:
+      Serialization:
+        Type: Migrate
+        To: TouchAndQueryDetectionMode
+        Migration: EnumToEnum

@@ -26,7 +26,7 @@ pub fn decode_internal<R: Read>(source: R, options: DecodeOptions) -> Result<Wea
     let mut state = ParseState::new(&mut tree, options);
 
     deserialize_root(&mut iterator, &mut state, root_id)?;
-    apply_referent_rewrites(&mut state);
+    apply_referent_rewrites(&mut state).map_err(|e| iterator.error(e))?;
     apply_shared_string_rewrites(&mut state).map_err(|e| iterator.error(e))?;
     apply_net_asset_rewrites(&mut state).map_err(|e| iterator.error(e))?;
 
@@ -71,6 +71,8 @@ pub enum DecodePropertyBehavior {
 pub struct DecodeOptions<'db> {
     property_behavior: DecodePropertyBehavior,
     database: &'db ReflectionDatabase<'db>,
+    reject_unresolved_references: bool,
+    instance_limits: Option<(usize, usize)>,
 }
 
 impl<'db> DecodeOptions<'db> {
@@ -80,6 +82,8 @@ impl<'db> DecodeOptions<'db> {
         DecodeOptions {
             property_behavior: DecodePropertyBehavior::IgnoreUnknown,
             database: rbx_reflection_database::get().unwrap(),
+            reject_unresolved_references: false,
+            instance_limits: None,
         }
     }
 
@@ -100,6 +104,26 @@ impl<'db> DecodeOptions<'db> {
         DecodeOptions { database, ..self }
     }
 
+    /// Returns an error for non-null references whose targets were not decoded.
+    /// By default, these references retain the document loader's null value.
+    #[inline]
+    pub fn reject_unresolved_references(self, reject_unresolved_references: bool) -> Self {
+        DecodeOptions {
+            reject_unresolved_references,
+            ..self
+        }
+    }
+
+    /// Limits decoded instances and their nesting depth, excluding the virtual DOM root.
+    /// Top-level instances have depth one. By default, neither limit is applied.
+    #[inline]
+    pub fn instance_limits(self, max_instances: usize, max_depth: usize) -> Self {
+        DecodeOptions {
+            instance_limits: Some((max_instances, max_depth)),
+            ..self
+        }
+    }
+
     /// A utility function to determine whether or not we should reference the
     /// reflection database at all.
     pub(crate) fn use_reflection(&self) -> bool {
@@ -118,6 +142,7 @@ pub struct ParseState<'dom, 'db> {
     tree: &'dom mut WeakDom,
 
     options: DecodeOptions<'db>,
+    instance_count: usize,
 
     /// Metadata deserialized from 'Meta' fields in the file.
     /// Known fields are:
@@ -172,6 +197,7 @@ impl<'dom, 'db> ParseState<'dom, 'db> {
         ParseState {
             tree,
             options,
+            instance_count: 0,
             metadata: HashMap::new(),
             referents_to_ids: HashMap::new(),
             referent_rewrites: Vec::new(),
@@ -237,10 +263,16 @@ impl<'dom, 'db> ParseState<'dom, 'db> {
     }
 }
 
-fn apply_referent_rewrites(state: &mut ParseState) {
+fn apply_referent_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind> {
     for rewrite in &state.referent_rewrites {
         let new_value = match state.referents_to_ids.get(&rewrite.referent_value) {
             Some(id) => *id,
+            None if state.options.reject_unresolved_references => {
+                return Err(DecodeErrorKind::UnresolvedReference {
+                    property_name: rewrite.property_name.to_string(),
+                    referent: rewrite.referent_value.clone(),
+                });
+            }
             None => continue,
         };
 
@@ -254,6 +286,7 @@ fn apply_referent_rewrites(state: &mut ParseState) {
             Variant::Ref(new_value),
         );
     }
+    Ok(())
 }
 
 fn apply_net_asset_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind> {
@@ -400,7 +433,7 @@ fn deserialize_root<R: Read>(
             XmlReadEvent::StartElement { name, .. } => {
                 match name.local_name.as_str() {
                     "Item" => {
-                        deserialize_instance(reader, state, parent_id)?;
+                        deserialize_instance(reader, state, parent_id, 1)?;
                     }
                     "External" => {
                         // This tag is always meaningless, there's nothing to do
@@ -515,7 +548,14 @@ fn deserialize_instance<R: Read>(
     reader: &mut XmlEventReader<R>,
     state: &mut ParseState,
     parent_id: Ref,
+    depth: usize,
 ) -> Result<(), DecodeError> {
+    if let Some((max_instances, max_depth)) = state.options.instance_limits {
+        if state.instance_count >= max_instances || depth > max_depth {
+            return Err(reader.error(DecodeErrorKind::InstanceLimitExceeded));
+        }
+    }
+    state.instance_count += 1;
     let (class_name, referent) = {
         let attributes = reader.expect_start_with_name("Item")?;
 
@@ -562,7 +602,7 @@ fn deserialize_instance<R: Read>(
                     deserialize_properties(reader, state, instance_id, &mut properties)?;
                 }
                 "Item" => {
-                    deserialize_instance(reader, state, instance_id)?;
+                    deserialize_instance(reader, state, instance_id, depth + 1)?;
                 }
                 _ => {
                     let event = reader.expect_next().unwrap();

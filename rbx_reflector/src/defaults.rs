@@ -5,11 +5,35 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::Context;
-use rbx_dom_weak::Instance;
-use rbx_reflection::ReflectionDatabase;
-use rbx_types::VariantType;
+use anyhow::{ensure, Context};
+use rbx_dom_weak::{Instance, WeakDom};
+use rbx_reflection::{DefaultCaptureStatus, ReflectionDatabase};
+use rbx_types::Variant;
 
+pub(crate) const SESSION_MARKER_NAME: &str = "RbxDomDefaultsSession";
+
+pub(crate) fn is_session_marker(instance: &Instance) -> bool {
+    instance.class == "StringValue" && instance.name == SESSION_MARKER_NAME
+}
+
+pub(crate) fn default_instances(tree: &WeakDom) -> impl Iterator<Item = &Instance> {
+    let mut found_classes = HashSet::new();
+    let mut to_visit = VecDeque::from_iter(tree.root().children());
+    std::iter::from_fn(move || {
+        while let Some(referent) = to_visit.pop_front() {
+            let instance = tree.get_by_ref(*referent).unwrap();
+            to_visit.extend(instance.children());
+            if is_session_marker(instance) || !found_classes.insert(instance.class) {
+                continue;
+            }
+            return Some(instance);
+        }
+        None
+    })
+}
+
+// Retained for legacy XML compatibility, never a generation fallback.
+#[allow(dead_code)]
 pub fn apply_defaults(
     database: &mut ReflectionDatabase,
     defaults_place: &PathBuf,
@@ -18,33 +42,118 @@ pub fn apply_defaults(
 
     let decode_options = rbx_xml::DecodeOptions::new()
         .property_behavior(rbx_xml::DecodePropertyBehavior::IgnoreUnknown)
-        .reflection_database(database);
+        .reflection_database(database)
+        .reject_unresolved_references(true);
 
     let tree =
         rbx_xml::from_reader(file, decode_options).context("Could not decode defaults place")?;
 
-    let mut found_classes = HashSet::new();
-    let mut to_visit = VecDeque::from_iter(tree.root().children());
-
-    while let Some(referent) = to_visit.pop_front() {
-        let instance = tree.get_by_ref(*referent).unwrap();
-
-        to_visit.extend(instance.children());
-
-        // Classes like Camera can exist twice since it is added to Workspace on save.
-        if found_classes.contains(&instance.class) {
-            continue;
-        }
-
-        found_classes.insert(instance.class);
-
-        apply_instance_defaults(database, instance);
+    // Validation and collection must select the same first instance of each class,
+    // excluding the session marker before class de-duplication.
+    for instance in default_instances(&tree) {
+        apply_instance_defaults(database, instance, |_, value| {
+            // Legacy XML establishes literal nulls, unlike selected native exports.
+            !matches!(value, Variant::Ref(referent) if referent.is_some())
+        });
     }
 
     Ok(())
 }
 
-fn apply_instance_defaults(database: &mut ReflectionDatabase, instance: &Instance) {
+// The caller resolves exact authorized identities from its private accepted capture.
+// Validate the whole collection before promoting or writing any class.
+pub(crate) fn apply_selected_defaults(
+    database: &mut ReflectionDatabase,
+    instances: &[&Instance],
+) -> anyhow::Result<()> {
+    ensure!(
+        !instances.is_empty(),
+        "Selected capture has no authorized targets"
+    );
+    for instance in instances {
+        ensure!(
+            database.classes.contains_key(instance.class.as_str()),
+            "Selected target class {:?} is missing from the reflection database",
+            instance.class.as_str(),
+        );
+        ensure!(
+            instance
+                .properties
+                .iter()
+                .any(|(name, value)| is_selected_default(name.as_str(), value)),
+            "Selected target class {:?} has no portable populated defaults",
+            instance.class.as_str(),
+        );
+    }
+    for instance in instances {
+        apply_instance_defaults(database, instance, is_selected_default);
+    }
+    Ok(())
+}
+
+pub(crate) fn is_selected_default(name: &str, value: &Variant) -> bool {
+    name != "Name" && is_portable_selected_value(value)
+}
+
+fn is_portable_selected_value(value: &Variant) -> bool {
+    match value {
+        // Even literal nulls/None cannot establish retained external pointer semantics
+        // through selected native export. Unique IDs are fixture identities, not defaults.
+        Variant::Ref(_) | Variant::UniqueId(_) => false,
+        Variant::Content(content) => content.as_uri().is_some(),
+        Variant::Attributes(attributes) => attributes
+            .iter()
+            .all(|(_, value)| is_portable_selected_value(value)),
+        // These supported forms contain no DOM references. Font/ContentId use strings;
+        // NetAssetRef and AssetContentMap hold opaque bytes or asset IDs, not DOM refs.
+        Variant::AssetContentMap(_)
+        | Variant::Axes(_)
+        | Variant::BinaryString(_)
+        | Variant::Bool(_)
+        | Variant::BrickColor(_)
+        | Variant::CFrame(_)
+        | Variant::Color3(_)
+        | Variant::Color3uint8(_)
+        | Variant::ColorSequence(_)
+        | Variant::ContentId(_)
+        | Variant::Enum(_)
+        | Variant::EnumItem(_)
+        | Variant::Faces(_)
+        | Variant::Float32(_)
+        | Variant::Float64(_)
+        | Variant::Font(_)
+        | Variant::Int32(_)
+        | Variant::Int64(_)
+        | Variant::MaterialColors(_)
+        | Variant::NetAssetRef(_)
+        | Variant::NumberRange(_)
+        | Variant::NumberSequence(_)
+        | Variant::OptionalCFrame(_)
+        | Variant::PhysicalProperties(_)
+        | Variant::Ray(_)
+        | Variant::Rect(_)
+        | Variant::Region3(_)
+        | Variant::Region3int16(_)
+        | Variant::SecurityCapabilities(_)
+        | Variant::SharedString(_)
+        | Variant::String(_)
+        | Variant::Tags(_)
+        | Variant::UDim(_)
+        | Variant::UDim2(_)
+        | Variant::Vector2(_)
+        | Variant::Vector2int16(_)
+        | Variant::Vector3(_)
+        | Variant::Vector3int16(_) => true,
+        // Future Variant forms require a portability audit before becoming evidence.
+        _ => false,
+    }
+}
+
+fn apply_instance_defaults(
+    database: &mut ReflectionDatabase,
+    instance: &Instance,
+    include: impl Fn(&str, &Variant) -> bool,
+) {
     let class = match database.classes.get_mut(instance.class.as_str()) {
         Some(class_descriptor) => class_descriptor,
         None => {
@@ -57,14 +166,198 @@ fn apply_instance_defaults(database: &mut ReflectionDatabase, instance: &Instanc
         }
     };
 
+    // Only a selected snapshot, rather than eligibility or a policy patch, establishes
+    // capture. Unsupported/missing properties remain unknown.
+    class.default_capture = DefaultCaptureStatus::Captured;
     for (property_name, property_value) in &instance.properties {
-        match property_value.ty() {
-            // We skip the Ref type because its default value is not useful.
-            VariantType::Ref => continue,
+        if !include(property_name.as_str(), property_value) {
+            continue;
+        }
+        class
+            .default_properties
+            .insert(property_name.as_str(), property_value.clone());
+    }
+}
 
-            _ => class
-                .default_properties
-                .insert(property_name.as_str(), property_value.clone()),
-        };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_reflection::{ClassDescriptor, DataType, PropertyDescriptor};
+    use rbx_types::{
+        AssetContentMap, Attributes, Content, NetAssetRef, Ref, UniqueId, VariantType,
+    };
+    use std::io::Write;
+
+    #[test]
+    fn selected_defaults_withhold_fixture_identity_and_nonportable_properties() {
+        let mut nested_ref = Attributes::new();
+        nested_ref.insert("Target".into(), Variant::Ref(Ref::none()));
+        let mut nested_content = Attributes::new();
+        nested_content.insert("Source".into(), Content::none().into());
+        let mut portable = Attributes::new();
+        portable.insert(
+            "Source".into(),
+            Content::from_uri("rbxasset://portable").into(),
+        );
+        portable.insert("Enabled".into(), true.into());
+        let mut map = AssetContentMap::new();
+        map.set_bundle_asset_id(Some(123));
+        map.insert("opaque".into(), vec![1, 2, 3].into());
+        let tree = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Part")
+                    .with_name("AuthoredFixtureName")
+                    .with_property("Name", "AuthoredPropertyName")
+                    .with_property("HistoryId", UniqueId::new(1, 2, 3))
+                    .with_property("UniqueId", UniqueId::nil())
+                    .with_property("NullTarget", Ref::none())
+                    .with_property("LocalTarget", Ref::new())
+                    .with_property("NoneContent", Content::none())
+                    .with_property("NullContent", Content::from_referent(Ref::none()))
+                    .with_property("ObjectContent", Content::from_referent(Ref::new()))
+                    .with_property(
+                        "NestedRef",
+                        Attributes::from_iter([
+                            ("PortableSibling".into(), true.into()),
+                            ("Nested".into(), nested_ref.into()),
+                        ]),
+                    )
+                    .with_property(
+                        "NestedContent",
+                        Attributes::from_iter([("Nested".into(), nested_content.into())]),
+                    )
+                    .with_property("PortableAttributes", portable.clone())
+                    .with_property("UriContent", Content::from_uri("rbxasset://portable"))
+                    .with_property("AssetMap", map.clone())
+                    .with_property("AssetRef", NetAssetRef::new(vec![4, 5]))
+                    .with_property("Archivable", true),
+            ),
+        );
+        let mut database = ReflectionDatabase::new();
+        database
+            .classes
+            .insert("Part", ClassDescriptor::new("Part"));
+        let instance = tree.get_by_ref(tree.root().children()[0]).unwrap();
+        apply_selected_defaults(&mut database, &[instance]).unwrap();
+        let class = &database.classes["Part"];
+        assert_eq!(class.default_capture, DefaultCaptureStatus::Captured);
+        assert_eq!(class.default_properties.len(), 5);
+        assert_eq!(class.default_properties["Archivable"], true.into());
+        assert_eq!(
+            class.default_properties["PortableAttributes"],
+            portable.into()
+        );
+        assert_eq!(
+            class.default_properties["UriContent"],
+            Content::from_uri("rbxasset://portable").into()
+        );
+        assert_eq!(class.default_properties["AssetMap"], map.into());
+        assert_eq!(
+            class.default_properties["AssetRef"],
+            NetAssetRef::new(vec![4, 5]).into()
+        );
+        for name in [
+            "Name",
+            "HistoryId",
+            "UniqueId",
+            "NullTarget",
+            "LocalTarget",
+            "NoneContent",
+            "NullContent",
+            "ObjectContent",
+            "NestedRef",
+            "NestedContent",
+        ] {
+            assert!(!class.default_properties.contains_key(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn unresolved_reference_cannot_establish_a_null_default() {
+        let mut database = ReflectionDatabase::new();
+        let mut class = ClassDescriptor::new("StringValue");
+        class.default_capture = DefaultCaptureStatus::Withheld;
+        class.properties.insert(
+            "Target",
+            PropertyDescriptor::new("Target", DataType::Value(VariantType::Ref)),
+        );
+        database.classes.insert("StringValue", class);
+        let mut file = tempfile::Builder::new()
+            .suffix(".rbxlx")
+            .tempfile()
+            .unwrap();
+        write!(file, "<roblox version=\"4\"><Item class=\"StringValue\" referent=\"defaults\"><Properties><Ref name=\"Target\">missing</Ref></Properties></Item></roblox>").unwrap();
+        let error = apply_defaults(&mut database, &file.path().to_path_buf()).unwrap_err();
+        assert!(format!("{error:#}").contains("unresolved reference \"missing\""));
+        let class = &database.classes["StringValue"];
+        assert_eq!(class.default_capture, DefaultCaptureStatus::Withheld);
+        assert!(class.default_properties.is_empty());
+    }
+
+    #[test]
+    fn session_marker_does_not_override_or_hide_string_value_defaults() {
+        let mut database = ReflectionDatabase::new();
+        let mut class = ClassDescriptor::new("StringValue");
+        class.properties.insert(
+            "Name",
+            PropertyDescriptor::new("Name", DataType::Value(VariantType::String)),
+        );
+        class.properties.insert(
+            "Value",
+            PropertyDescriptor::new("Value", DataType::Value(VariantType::String)),
+        );
+        for name in ["NullTarget", "LocalTarget"] {
+            class.properties.insert(
+                name,
+                PropertyDescriptor::new(name, DataType::Value(VariantType::Ref)),
+            );
+        }
+        class.default_capture = DefaultCaptureStatus::Withheld;
+        database.classes.insert("StringValue", class);
+        let mut missing = ClassDescriptor::new("UnavailableClass");
+        missing.default_capture = DefaultCaptureStatus::MetadataUnavailable;
+        database.classes.insert("UnavailableClass", missing);
+        let mut withheld = ClassDescriptor::new("UncollectedClass");
+        withheld.default_capture = DefaultCaptureStatus::Withheld;
+        database.classes.insert("UncollectedClass", withheld);
+        let mut file = tempfile::Builder::new()
+            .suffix(".rbxlx")
+            .tempfile()
+            .unwrap();
+        write!(
+            file,
+            "<roblox version=\"4\">\
+             <Item class=\"StringValue\" referent=\"marker\"><Properties>\
+             <string name=\"Name\">{SESSION_MARKER_NAME}</string>\
+             <string name=\"Value\">private-session-nonce</string></Properties></Item>\
+             <Item class=\"StringValue\" referent=\"defaults\"><Properties>\
+             <string name=\"Value\"></string>\
+             <Ref name=\"NullTarget\">null</Ref>\
+             <Ref name=\"LocalTarget\">defaults</Ref></Properties></Item>\
+             <Item class=\"StringValue\" referent=\"later\"><Properties>\
+             <string name=\"Value\">not-the-first-snapshot</string></Properties></Item></roblox>",
+        )
+        .unwrap();
+        apply_defaults(&mut database, &file.path().to_path_buf()).unwrap();
+        assert_eq!(
+            database.classes["StringValue"].default_properties["Value"],
+            Variant::String(String::new()),
+        );
+        let class = &database.classes["StringValue"];
+        assert_eq!(class.default_capture, DefaultCaptureStatus::Captured);
+        assert_eq!(
+            class.default_properties["NullTarget"],
+            Variant::Ref(Ref::none())
+        );
+        assert!(!class.default_properties.contains_key("LocalTarget"));
+        assert_eq!(
+            database.classes["UnavailableClass"].default_capture,
+            DefaultCaptureStatus::MetadataUnavailable
+        );
+        assert_eq!(
+            database.classes["UncollectedClass"].default_capture,
+            DefaultCaptureStatus::Withheld
+        );
     }
 }

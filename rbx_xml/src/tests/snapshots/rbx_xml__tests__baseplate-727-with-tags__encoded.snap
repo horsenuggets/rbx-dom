@@ -30,7 +30,6 @@ expression: encoded_text
       <float name="Gravity">196.2</float>
       <UniqueId name="HistoryId">00000000000000000000000000000000</UniqueId>
       <token name="IKControlConstraintSupport">0</token>
-      <token name="ImprovedAnimationConstraint">0</token>
       <token name="ImprovedPhysicsReplication">0</token>
       <token name="LayeredClothingCacheOptimizations">0</token>
       <token name="LevelOfDetail">0</token>
@@ -65,11 +64,9 @@ expression: encoded_text
       <token name="PhysicsSteppingMethod">0</token>
       <token name="PlayerCharacterDestroyBehavior">0</token>
       <token name="PlayerScriptsUseInputActionSystem">0</token>
-      <token name="PrimalPhysicsSolver">0</token>
       <Ref name="PrimaryPart">null</Ref>
       <token name="RejectCharacterDeletions">0</token>
       <token name="RenderingCacheOptimizations">0</token>
-      <token name="ReplicateInstanceDestroySetting">0</token>
       <token name="Retargeting">0</token>
       <bool name="DefinesCapabilities">false</bool>
       <token name="SandboxedInstanceMode">0</token>
@@ -959,7 +956,6 @@ expression: encoded_text
       <token name="ChatVersion">1</token>
       <bool name="CreateDefaultCommands">true</bool>
       <bool name="CreateDefaultTextChannels">true</bool>
-      <token name="EnableProtectedChat">0</token>
       <bool name="HasSeenDeprecationDialog">false</bool>
       <UniqueId name="HistoryId">00000000000000000000000000000000</UniqueId>
       <bool name="IsLegacyChatDisabled">true</bool>
@@ -1416,23 +1412,8 @@ expression: encoded_text
       <token name="DevTouchMovementMode">0</token>
       <token name="EnableDynamicHeads">0</token>
       <bool name="EnableMouseLockOption">true</bool>
-      <int64 name="GameSettingsAssetIDFace">0</int64>
-      <int64 name="GameSettingsAssetIDHead">0</int64>
-      <int64 name="GameSettingsAssetIDLeftArm">0</int64>
-      <int64 name="GameSettingsAssetIDLeftLeg">0</int64>
-      <int64 name="GameSettingsAssetIDPants">0</int64>
-      <int64 name="GameSettingsAssetIDRightArm">0</int64>
-      <int64 name="GameSettingsAssetIDRightLeg">0</int64>
-      <int64 name="GameSettingsAssetIDShirt">0</int64>
-      <int64 name="GameSettingsAssetIDTeeShirt">0</int64>
-      <int64 name="GameSettingsAssetIDTorso">0</int64>
       <token name="GameSettingsAvatar">1</token>
       <token name="GameSettingsR15Collision">0</token>
-      <NumberRange name="GameSettingsScaleRangeBodyType">0 1 </NumberRange>
-      <NumberRange name="GameSettingsScaleRangeHead">0.95 1 </NumberRange>
-      <NumberRange name="GameSettingsScaleRangeHeight">0.9 1.05 </NumberRange>
-      <NumberRange name="GameSettingsScaleRangeProportion">0 1 </NumberRange>
-      <NumberRange name="GameSettingsScaleRangeWidth">0.7 1 </NumberRange>
       <float name="HealthDisplayDistance">100</float>
       <UniqueId name="HistoryId">00000000000000000000000000000000</UniqueId>
       <bool name="LoadCharacterAppearance">true</bool>
@@ -1754,7 +1735,6 @@ expression: encoded_text
           <SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
           <token name="CollisionMode">0</token>
           <UniqueId name="HistoryId">00000000000000000000000000000000</UniqueId>
-          <token name="HitAndTouchDetectionMode">0</token>
           <token name="LegacyCollisionMode">1</token>
           <bool name="DefinesCapabilities">false</bool>
           <Vector3 name="SingleColliderSize">
@@ -1764,6 +1744,7 @@ expression: encoded_text
           </Vector3>
           <int64 name="SourceAssetId">-1</int64>
           <BinaryString name="Tags"></BinaryString>
+          <token name="TouchAndQueryDetectionMode">0</token>
           <UniqueId name="UniqueId">7edfffb096708e650a5620f100000e02</UniqueId>
         </Properties>
       </Item>
@@ -1783,7 +1764,6 @@ expression: encoded_text
           <bool name="EnableRunning">true</bool>
           <bool name="EnableSitting">true</bool>
           <bool name="EnableSprinting">true</bool>
-          <bool name="EnableStrafing">true</bool>
           <bool name="EnableSwimming">true</bool>
           <UniqueId name="HistoryId">00000000000000000000000000000000</UniqueId>
           <bool name="DefinesCapabilities">false</bool>

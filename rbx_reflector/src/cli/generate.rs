@@ -13,16 +13,19 @@ use rbx_reflection::{
 };
 use rbx_types::VariantType;
 use rmp_serde::Serializer;
+use roblox_install::RobloxStudio;
 use serde::Serialize;
 use tempfile::tempdir;
 
 use crate::{
     api_dump::{Dump, DumpClassMember, Security, Tag, ValueCategory},
-    defaults::apply_defaults,
     patches::PatchSources,
 };
 
-use super::{defaults_place::DefaultsPlaceSubcommand, dump::DumpSubcommand};
+use super::{
+    check_cancelled, defaults_place::DefaultsPlaceSubcommand, dump::DumpSubcommand,
+    studio_plugins_directory,
+};
 
 /// Generate a reflection database from the system's Roblox Studio installation
 /// and write it to disk.
@@ -30,6 +33,9 @@ use super::{defaults_place::DefaultsPlaceSubcommand, dump::DumpSubcommand};
 pub struct GenerateSubcommand {
     #[clap(long)]
     pub patches: Option<PathBuf>,
+    /// Override Studio's persisted PluginsDir with an existing absolute directory.
+    #[clap(long)]
+    pub studio_plugins_dir: Option<PathBuf>,
     /// Where to output the reflection database. The output format is inferred
     /// from the file path and supports JSON (.json) and MessagePack (.msgpack).
     pub output: Vec<PathBuf>,
@@ -43,27 +49,38 @@ pub struct GenerateSubcommand {
 
 impl GenerateSubcommand {
     pub fn run(&self) -> anyhow::Result<()> {
+        check_cancelled()?;
+        let studio_install =
+            RobloxStudio::locate().context("Could not locate Roblox Studio install")?;
+        let plugins_directory =
+            studio_plugins_directory(&studio_install, self.studio_plugins_dir.as_deref())?;
         let temp_dir = tempdir()?;
         let api_dump_path = temp_dir.path().join("api-dump.json");
-        let defaults_place_path = temp_dir.path().join("defaults-place.rbxlx");
+        let defaults_place_path = temp_dir.path().join("defaults-selected.rbxm");
 
         DumpSubcommand {
             output: api_dump_path.clone(),
         }
-        .run()?;
+        .run_with_studio(&studio_install)?;
 
         let contents = fs::read_to_string(&api_dump_path).context("Could not read API dump")?;
         let dump = serde_json::from_str(&contents).context("Invalid API dump")?;
 
         let studio_info = DefaultsPlaceSubcommand {
             api_dump: api_dump_path,
-            output: defaults_place_path.clone(),
+            construction_pilot: true,
+            output: defaults_place_path,
+            studio_plugins_dir: self.studio_plugins_dir.clone(),
         }
-        .run()?;
+        .run_with_studio(&studio_install, &plugins_directory)?;
 
+        check_cancelled()?;
         let mut database = ReflectionDatabase::new();
 
         apply_dump(&mut database, &dump)?;
+        studio_info
+            .metadata
+            .initialize_default_capture(&mut database);
 
         let patch_sources;
         let patches;
@@ -72,15 +89,18 @@ impl GenerateSubcommand {
             patches = patch_sources.parse()?;
 
             patches.apply_pre_default(&mut database)?;
-            apply_defaults(&mut database, &defaults_place_path)?;
+            studio_info.apply_selected_defaults(&mut database)?;
             patches.apply_post_default(&mut database)?;
+            patches.validate_migrations(&database)?;
         } else {
-            apply_defaults(&mut database, &defaults_place_path)?;
+            studio_info.apply_selected_defaults(&mut database)?;
         }
 
         database.version = studio_info.version;
 
+        check_cancelled()?;
         for path in &self.output {
+            check_cancelled()?;
             let extension = path.extension().unwrap_or_default().to_str();
 
             let mut file = BufWriter::new(File::create(path)?);
@@ -212,9 +232,9 @@ fn apply_dump<'db>(database: &mut ReflectionDatabase<'db>, dump: &'db Dump) -> a
                             (Some(variant_type), _) => DataType::Value(variant_type),
 
                             // The data type does not have a corresponding
-                            // VariantType, and it serializes. This is a case
-                            // where we should fail. It means that we may need
-                            // to implement the data type.
+                            // VariantType, and it serializes. Warn and skip the
+                            // unsupported property. A class-level capture cannot
+                            // establish this property's missing default.
                             //
                             // There is a special exception for QDir and QFont,
                             // because these types serialize under a few
@@ -295,6 +315,7 @@ fn apply_dump<'db>(database: &mut ReflectionDatabase<'db>, dump: &'db Dump) -> a
 
 fn variant_type_from_str(type_name: &str) -> Option<VariantType> {
     Some(match type_name {
+        "AssetContentMap" => VariantType::AssetContentMap,
         "Axes" => VariantType::Axes,
         "BinaryString" => VariantType::BinaryString,
         "BrickColor" => VariantType::BrickColor,

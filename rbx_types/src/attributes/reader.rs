@@ -52,7 +52,7 @@ pub(crate) fn read_attributes<R: Read>(
             VariantType::ColorSequence => {
                 let size = read_u32(&mut value)
                     .map_err(|_| AttributeError::ReadType("ColorSequence length"))?;
-                let mut keypoints = Vec::with_capacity(size as usize);
+                let mut keypoints = Vec::new();
 
                 for _ in 0..size {
                     // `envelope` is always zero and can be ignored.
@@ -93,7 +93,7 @@ pub(crate) fn read_attributes<R: Read>(
                 let size = read_u32(&mut value)
                     .map_err(|_| AttributeError::ReadType("NumberSequence length"))?;
 
-                let mut keypoints = Vec::with_capacity(size as usize);
+                let mut keypoints = Vec::new();
 
                 for _ in 0..size {
                     let envelope = read_f32(&mut value)
@@ -268,9 +268,15 @@ fn read_f64<R: Read>(mut reader: R) -> io::Result<f64> {
 }
 
 fn read_string<R: Read>(mut reader: R) -> io::Result<Vec<u8>> {
-    let size = read_u32(&mut reader)? as usize;
-    let mut characters = vec![0u8; size];
-    reader.read_exact(&mut characters)?;
+    let size = read_u32(&mut reader)?;
+    let mut characters = Vec::new();
+    reader.take(u64::from(size)).read_to_end(&mut characters)?;
+    if characters.len() != size as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        ));
+    }
     Ok(characters)
 }
 
@@ -330,6 +336,49 @@ fn read_exact_or_none<R: Read>(mut reader: R, mut buf: &mut [u8]) -> io::Result<
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn truncated_sequences_with_large_counts() {
+        for (ty, keypoint_size, expected_field) in [
+            (VariantType::ColorSequence, 20, "ColorSequenceKeypoint time"),
+            (VariantType::NumberSequence, 12, "NumberSequence time"),
+        ] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.push(b'k');
+            bytes.push(type_id::from_variant_type(ty).unwrap());
+            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+            // One complete keypoint, followed by only the next envelope.
+            bytes.resize(bytes.len() + keypoint_size + 4, 0);
+
+            match read_attributes(bytes.as_slice()).unwrap_err() {
+                AttributeError::ReadType(field) => assert_eq!(field, expected_field),
+                err => panic!("unexpected error {:?}", err),
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_string_with_large_length() {
+        let mut bytes = u32::MAX.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"short");
+        let mut reader = bytes.as_slice();
+
+        let err = read_string(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "failed to fill whole buffer");
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn string_read_stops_at_declared_length() {
+        let mut reader = &b"\x03\x00\x00\x00abc\x00\x00\x00\x00tail"[..];
+
+        assert_eq!(read_string(&mut reader).unwrap(), b"abc");
+        assert!(read_string(&mut reader).unwrap().is_empty());
+        assert_eq!(reader, b"tail");
+    }
 
     #[test]
     #[allow(clippy::bool_assert_comparison)]
