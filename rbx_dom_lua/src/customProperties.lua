@@ -28,6 +28,12 @@ local TERRAIN_MATERIAL_COLORS = {
 	Enum.Material.Pavement,
 }
 
+local function checkAccess(callback)
+	if callback then
+		callback()
+	end
+end
+
 local function isAttributeNameValid(attributeName)
 	-- For SetAttribute to succeed, the attribute name must be less than or
 	-- equal to 100 characters...
@@ -49,14 +55,16 @@ end
 return {
 	Instance = {
 		Attributes = {
-			read = function(instance)
+			read = function(instance, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance:GetAttributes()
 			end,
-			write = function(instance, _, value)
+			write = function(instance, _, value, accessCheck)
 				if typeof(value) ~= "table" then
 					return false, Error.new(Error.Kind.CannotParseBinaryString)
 				end
 
+				checkAccess(accessCheck)
 				local existing = instance:GetAttributes()
 				local didAllWritesSucceed = true
 
@@ -73,6 +81,7 @@ return {
 						continue
 					end
 
+					checkAccess(accessCheck)
 					instance:SetAttribute(attributeName, attributeValue)
 				end
 
@@ -87,6 +96,7 @@ return {
 					end
 
 					if value[existingAttributeName] == nil then
+						checkAccess(accessCheck)
 						instance:SetAttribute(existingAttributeName, nil)
 					end
 				end
@@ -95,10 +105,12 @@ return {
 			end,
 		},
 		Tags = {
-			read = function(instance)
+			read = function(instance, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, CollectionService:GetTags(instance)
 			end,
-			write = function(instance, _, value)
+			write = function(instance, _, value, accessCheck)
+				checkAccess(accessCheck)
 				local existingTags = CollectionService:GetTags(instance)
 
 				local unseenTags = {}
@@ -108,10 +120,12 @@ return {
 
 				for _, tag in ipairs(value) do
 					unseenTags[tag] = nil
+					checkAccess(accessCheck)
 					CollectionService:AddTag(instance, tag)
 				end
 
 				for tag in pairs(unseenTags) do
+					checkAccess(accessCheck)
 					CollectionService:RemoveTag(instance, tag)
 				end
 
@@ -121,10 +135,12 @@ return {
 	},
 	LocalizationTable = {
 		Contents = {
-			read = function(instance, _)
+			read = function(instance, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance:GetContents()
 			end,
-			write = function(instance, _, value)
+			write = function(instance, _, value, accessCheck)
+				checkAccess(accessCheck)
 				instance:SetContents(value)
 				return true
 			end,
@@ -132,21 +148,25 @@ return {
 	},
 	Model = {
 		Scale = {
-			read = function(instance, _, _)
+			read = function(instance, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance:GetScale()
 			end,
-			write = function(instance, _, value)
+			write = function(instance, _, value, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance:ScaleTo(value)
 			end,
 		},
 		WorldPivotData = {
-			read = function(instance)
+			read = function(instance, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance.WorldPivot
 			end,
-			write = function(instance, _, value)
+			write = function(instance, _, value, accessCheck)
 				if value == nil then
 					return true, nil
 				else
+					checkAccess(accessCheck)
 					instance.WorldPivot = value
 					return true
 				end
@@ -155,22 +175,24 @@ return {
 	},
 	Terrain = {
 		MaterialColors = {
-			read = function(instance: Terrain)
+			read = function(instance: Terrain, _, accessCheck)
 				-- There's no way to get a list of every color, so we have to
 				-- make one.
 				local colors = {}
 				for _, material in TERRAIN_MATERIAL_COLORS do
+					checkAccess(accessCheck)
 					colors[material] = instance:GetMaterialColor(material)
 				end
 
 				return true, colors
 			end,
-			write = function(instance: Terrain, _, value: { [Enum.Material]: Color3 })
+			write = function(instance: Terrain, _, value: { [Enum.Material]: Color3 }, accessCheck)
 				if typeof(value) ~= "table" then
 					return false, Error.new(Error.Kind.CannotParseBinaryString)
 				end
 
 				for material, color in value do
+					checkAccess(accessCheck)
 					instance:SetMaterialColor(material, color)
 				end
 
@@ -180,10 +202,15 @@ return {
 	},
 	Script = {
 		Source = {
-			read = function(instance: Script)
+			read = function(instance: Script, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, ScriptEditorService:GetEditorSource(instance)
 			end,
-			write = function(instance: Script, _, value: string)
+			write = function(instance: Script, _, value: string, accessCheck)
+				assert(
+					accessCheck == nil,
+					"Guarded asynchronous Source writes are unsupported by this synchronous API."
+				)
 				task.spawn(function()
 					ScriptEditorService:UpdateSourceAsync(instance, function()
 						return value
@@ -195,10 +222,15 @@ return {
 	},
 	ModuleScript = {
 		Source = {
-			read = function(instance: ModuleScript)
+			read = function(instance: ModuleScript, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, ScriptEditorService:GetEditorSource(instance)
 			end,
-			write = function(instance: ModuleScript, _, value: string)
+			write = function(instance: ModuleScript, _, value: string, accessCheck)
+				assert(
+					accessCheck == nil,
+					"Guarded asynchronous Source writes are unsupported by this synchronous API."
+				)
 				task.spawn(function()
 					ScriptEditorService:UpdateSourceAsync(instance, function()
 						return value
@@ -210,20 +242,24 @@ return {
 	},
 	StyleRule = {
 		Properties = {
-			read = function(instance: StyleRule)
+			read = function(instance: StyleRule, _, accessCheck)
+				checkAccess(accessCheck)
 				return true, instance:GetProperties()
 			end,
-			write = function(instance: StyleRule, _, value: { [any]: any })
+			write = function(instance: StyleRule, _, value: { [any]: any }, accessCheck)
 				if typeof(value) ~= "table" then
 					return false, Error.new(Error.Kind.CannotParseBinaryString)
 				end
 
+				checkAccess(accessCheck)
 				local existing = instance:GetProperties()
 
+				checkAccess(accessCheck)
 				instance:SetProperties(value)
 
 				for existingItemName in pairs(existing) do
 					if value[existingItemName] == nil then
+						checkAccess(accessCheck)
 						instance:SetProperty(existingItemName, nil)
 					end
 				end

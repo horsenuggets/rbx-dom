@@ -41,8 +41,14 @@ function PropertyDescriptor.fromRaw(data, className, propertyName)
 	}, PropertyDescriptor)
 end
 
-function PropertyDescriptor:read(instance)
+-- checkAccess is optional and must throw to refuse access. It is called immediately
+-- before each engine operation, including individual accesses inside custom properties.
+-- Refusals propagate to the caller rather than becoming ordinary property errors.
+function PropertyDescriptor:read(instance, checkAccess)
 	if self.scriptability == "ReadWrite" or self.scriptability == "Read" then
+		if checkAccess then
+			checkAccess()
+		end
 		local success, value = xpcall(get, debug.traceback, instance, self.name)
 
 		if success then
@@ -54,17 +60,17 @@ function PropertyDescriptor:read(instance)
 
 	if self.scriptability == "Custom" then
 		if customProperties[self.className] == nil then
-			local fullName = ("%s.%s"):format(instance.className, self.name)
+			local fullName = ("%s.%s"):format(self.className, self.name)
 			return false, Error.new(Error.Kind.PropertyNotReadable, fullName)
 		end
 
 		local interface = customProperties[self.className][self.name]
 
-		return interface.read(instance, self.name)
+		return interface.read(instance, self.name, checkAccess)
 	end
 
 	if self.scriptability == "None" or self.scriptability == "Write" then
-		local fullName = ("%s.%s"):format(instance.className, self.name)
+		local fullName = ("%s.%s"):format(self.className, self.name)
 
 		return false, Error.new(Error.Kind.PropertyNotReadable, fullName)
 	end
@@ -72,8 +78,11 @@ function PropertyDescriptor:read(instance)
 	error(("Internal error: unexpected value of 'scriptability': %s"):format(tostring(self.scriptability)), 2)
 end
 
-function PropertyDescriptor:write(instance, value)
+function PropertyDescriptor:write(instance, value, checkAccess)
 	if self.scriptability == "ReadWrite" or self.scriptability == "Write" then
+		if checkAccess then
+			checkAccess()
+		end
 		local success, err = xpcall(set, debug.traceback, instance, self.name, value)
 
 		if success then
@@ -85,20 +94,31 @@ function PropertyDescriptor:write(instance, value)
 
 	if self.scriptability == "Custom" then
 		if customProperties[self.className] == nil then
-			local fullName = ("%s.%s"):format(instance.className, self.name)
+			local fullName = ("%s.%s"):format(self.className, self.name)
 			return false, Error.new(Error.Kind.PropertyNotWritable, fullName)
 		end
 
 		local interface = customProperties[self.className][self.name]
 
-		return interface.write(instance, self.name, value)
+		return interface.write(instance, self.name, value, checkAccess)
 	end
 
 	if self.scriptability == "None" or self.scriptability == "Read" then
-		local fullName = ("%s.%s"):format(instance.className, self.name)
+		local fullName = ("%s.%s"):format(self.className, self.name)
 
 		return false, Error.new(Error.Kind.PropertyNotWritable, fullName)
 	end
+
+	error(("Internal error: unexpected value of 'scriptability': %s"):format(tostring(self.scriptability)), 2)
+end
+
+-- This explicit entry point requires a check function and guarantees per-access checks
+-- instead of silently ignoring an extra argument in an older descriptor implementation.
+-- Asynchronous Source writes cannot honor this synchronous contract and throw before
+-- scheduling work or accessing Source, even when the supplied check would allow access.
+function PropertyDescriptor:writeGuarded(instance, value, checkAccess)
+	assert(typeof(checkAccess) == "function", "writeGuarded requires an access check function.")
+	return self:write(instance, value, checkAccess)
 end
 
 return PropertyDescriptor
