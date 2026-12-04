@@ -615,6 +615,69 @@ fn mixed_particle_schemas_use_concrete_defaults() {
 }
 
 #[test]
+fn mixed_script_and_material_rows_use_captured_concrete_defaults() {
+    let bundled = rbx_reflection_database::get().unwrap();
+    for (class, property, authored) in [
+        ("ModuleScript", "SourceAssetId", Variant::Int64(87234)),
+        (
+            "MaterialVariant",
+            "MetalnessMapContent",
+            Variant::Content(Content::from_uri("rbxasset://authored-material")),
+        ),
+    ] {
+        assert_eq!(
+            bundled.classes[class].default_capture,
+            DefaultCaptureStatus::Captured
+        );
+        let captured = &bundled.classes[class].default_properties[property];
+        assert_ne!(&authored, captured);
+        for authored_first in [true, false] {
+            let authored_row = InstanceBuilder::new(class)
+                .with_name("Authored")
+                .with_property(property, authored.clone());
+            let missing_row = InstanceBuilder::new(class).with_name("Missing");
+            let children = if authored_first {
+                [authored_row, missing_row]
+            } else {
+                [missing_row, authored_row]
+            };
+            let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children(children));
+            let mut bytes = Vec::new();
+            to_writer(&mut bytes, &tree, tree.root().children()).unwrap();
+            let decoded = Deserializer::new()
+                .reject_unresolved_references(true)
+                .deserialize(bytes.as_slice())
+                .unwrap();
+            for referent in decoded.root().children() {
+                let row = decoded.get_by_ref(*referent).unwrap();
+                let expected = if row.name == "Authored" {
+                    &authored
+                } else {
+                    captured
+                };
+                assert_eq!(row.properties.get(&property.into()), Some(expected));
+            }
+            for withhold_class in [true, false] {
+                let mut unavailable = bundled.clone();
+                let descriptor = unavailable.classes.get_mut(class).unwrap();
+                if withhold_class {
+                    descriptor.default_capture = DefaultCaptureStatus::Withheld;
+                } else {
+                    descriptor.default_properties.remove(property);
+                }
+                let mut rejected = Vec::new();
+                let error = Serializer::new()
+                    .reflection_database(&unavailable)
+                    .serialize(&mut rejected, &tree, tree.root().children())
+                    .unwrap_err();
+                assert!(error.to_string().contains(&format!("{class}.{property}")));
+                assert!(rejected.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn unknown_asset_content_maps_require_authored_values() {
     let mut value = AssetContentMap::new();
     value.insert("Entry".into(), vec![0, 255, 17].into());

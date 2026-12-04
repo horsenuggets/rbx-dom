@@ -363,12 +363,14 @@ mod tests {
                     };
                     let expected = if ty == Type::Ref {
                         Variant::Ref(referent)
-                    } else if target == -1 {
-                        Variant::Content(Content::none())
                     } else {
                         Variant::Content(Content::from_referent(referent))
                     };
                     assert_eq!(instance.properties.get(&"Value".into()), Some(&expected));
+                    if target == -1 {
+                        let instance = ordinary.get_by_ref(ordinary.root().children()[0]).unwrap();
+                        assert_eq!(instance.properties.get(&"Value".into()), Some(&expected));
+                    }
                 }
             }
         }

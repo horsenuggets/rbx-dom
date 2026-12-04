@@ -1705,7 +1705,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                                     InnerError::MalformedFile("missing Content object reference"),
                                 )?;
                                 if read_value == -1 {
-                                    Content::none()
+                                    Content::from_referent(Ref::none())
                                 } else if let Some(key) = self.instance_key_by_ref.get(&read_value)
                                 {
                                     Content::from_referent(key.referent)
