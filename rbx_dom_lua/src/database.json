@@ -43317,17 +43317,75 @@
         }
       },
       "DefaultProperties": {
+        "AlphaMode": {
+          "Enum": 3
+        },
         "Archivable": {
           "Bool": true
         },
+        "Attributes": {
+          "Attributes": {}
+        },
+        "BaseMaterial": {
+          "Enum": 256
+        },
+        "Capabilities": {
+          "SecurityCapabilities": 0
+        },
+        "ColorMapContent": {
+          "Content": "None"
+        },
+        "CustomPhysicalProperties": {
+          "PhysicalProperties": "Default"
+        },
+        "EmissiveMaskContent": {
+          "Content": "None"
+        },
+        "EmissiveStrength": {
+          "Float32": 1.0
+        },
+        "EmissiveTint": {
+          "Color3": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
+        },
+        "MaterialPattern": {
+          "Enum": 0
+        },
+        "MetalnessMapContent": {
+          "Content": "None"
+        },
+        "NormalMapContent": {
+          "Content": "None"
+        },
+        "RoughnessMapContent": {
+          "Content": "None"
+        },
+        "Sandboxed": {
+          "Bool": false
+        },
+        "SerializedOverrides": {
+          "BinaryString": ""
+        },
+        "SourceAssetId": {
+          "Int64": -1
+        },
+        "StudsPerTile": {
+          "Float32": 10.0
+        },
+        "Tags": {
+          "Tags": []
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
       },
-      "DefaultCapture": "Withheld",
+      "DefaultCapture": "Captured",
       "PolicyDefaultProperties": [
         "Archivable",
         "HistoryId",
@@ -45065,17 +45123,41 @@
         "Archivable": {
           "Bool": true
         },
+        "Attributes": {
+          "Attributes": {}
+        },
+        "Capabilities": {
+          "SecurityCapabilities": 0
+        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
+        "LinkedSource": {
+          "ContentId": ""
+        },
+        "Sandboxed": {
+          "Bool": false
+        },
         "ScriptGuid": {
           "String": ""
+        },
+        "SerializedOverrides": {
+          "BinaryString": ""
+        },
+        "Source": {
+          "String": ""
+        },
+        "SourceAssetId": {
+          "Int64": -1
+        },
+        "Tags": {
+          "Tags": []
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
       },
-      "DefaultCapture": "Withheld",
+      "DefaultCapture": "Captured",
       "PolicyDefaultProperties": [
         "Archivable",
         "HistoryId",
