@@ -1,7 +1,8 @@
 -- Authenticate only the owned unpublished, stopped fixture. Metadata mode only
 -- describes public reflection metadata. Selected mode inventories complete owned
 -- closures and transfers native bytes only after the explicit session-bound handoff.
--- Neither mode reads defaults, Source or attributes, starts Play, or saves a place.
+-- Selected mode observes only approved MaterialVariant Content source kinds. Neither
+-- mode reads Source or attributes, starts Play, or saves a place.
 local connections = {}
 local refusalReason = "The owned reflection fixture was refused."
 local function run()
@@ -360,6 +361,8 @@ local function run()
 		{ class = "Model", operation = "new", name = "RbxDomCapture_Model", parent = 0 },
 		{ class = "StringValue", operation = "new", name = "RbxDomCapture_StringValue", parent = 0 },
 		{ class = "ParticleEmitter", operation = "new", name = "RbxDomCapture_ParticleEmitter", parent = 1 },
+		{ class = "ModuleScript", operation = "new", name = "RbxDomCapture_ModuleScript", parent = 0 },
+		{ class = "MaterialVariant", operation = "new", name = "RbxDomCapture_MaterialVariant", parent = 0 },
 	}
 	local function checkPermit(operation)
 		local record = records[operation.class]
@@ -369,7 +372,7 @@ local function run()
 			assert(publicCapabilities[name] == true)
 		end
 	end
-	assert(arrayLength(CONSTRUCTION_PLAN, 4) == 4)
+	assert(arrayLength(CONSTRUCTION_PLAN, 6) == 6)
 	local plan = {}
 	for index, operation in ipairs(CONSTRUCTION_PLAN) do
 		assert(type(operation) == "table" and getmetatable(operation) == nil)
@@ -442,17 +445,79 @@ local function run()
 			status = "accepted",
 		})
 	end
-	local roots = { targets[1], targets[2], targets[3] }
+	local roots = {}
+	local rootTargets = {}
+	local contentTargetIndex
+	for index, operation in ipairs(plan) do
+		local target = targets[index]
+		if operation.parent == 0 then
+			rootTargets[target] = true
+			table.insert(roots, target)
+		end
+		if operation.class == "MaterialVariant" then
+			assert(contentTargetIndex == nil)
+			contentTargetIndex = index
+		end
+	end
 	checkTargets = function()
+		local rootCount = 0
 		for index, operation in ipairs(plan) do
 			local target = targets[index]
 			local parent = if operation.parent == 0 then nil else targets[operation.parent]
-			assert(typeof(target) == "Instance" and ids[target] == outcomes[index].targetId)
+			assert(typeof(target) == "Instance" and usedTargets[target] and ids[target] == outcomes[index].targetId)
 			assert(target.ClassName == operation.class and target.Name == operation.name and target.Parent == parent)
 			if operation.parent == 0 then
-				assert(roots[index] == target and target.Parent == nil)
+				assert(rootTargets[target] and target.Parent == nil)
+				rootCount += 1
+			else
+				assert(not rootTargets[target])
 			end
 		end
+		assert(arrayLength(roots, #plan) == rootCount)
+		local seenRoots = {}
+		for _, root in ipairs(roots) do
+			assert(rootTargets[root] and usedTargets[root] and not seenRoots[root])
+			seenRoots[root] = true
+		end
+	end
+	local contentProperties = {}
+	if contentTargetIndex ~= nil then
+		arrayLength(CONTENT_PROPERTIES, 32)
+		local previous
+		for _, property in ipairs(CONTENT_PROPERTIES) do
+			assert(type(property) == "string" and #property > 0 and #property <= 128)
+			assert(string.match(property, "^[%a_][%w_]*$") and (previous == nil or previous < property))
+			table.insert(contentProperties, property)
+			previous = property
+		end
+	end
+	local function emptyContents()
+		checkCurrent()
+		local observations = {}
+		if contentTargetIndex ~= nil then
+			local target = targets[contentTargetIndex]
+			local outcome = outcomes[contentTargetIndex]
+			assert(usedTargets[target] and ids[target] == outcome.targetId)
+			assert(target.ClassName == "MaterialVariant" and outcome.class == "MaterialVariant")
+			local sourceTypes = Enum.ContentSourceType
+			for _, property in ipairs(contentProperties) do
+				local content = target[property]
+				assert(typeof(content) == "Content")
+				local sourceType = content.SourceType
+				assert(typeof(sourceType) == "EnumItem" and sourceType.EnumType == sourceTypes)
+				assert(
+					sourceType == sourceTypes.None or sourceType == sourceTypes.Uri or sourceType == sourceTypes.Object
+				)
+				if sourceType == sourceTypes.None then
+					table.insert(
+						observations,
+						{ targetId = outcome.targetId, property = property, sourceType = "None" }
+					)
+				end
+			end
+		end
+		checkCurrent()
+		return observations
 	end
 	local function snapshot()
 		checkCurrent()
@@ -460,7 +525,7 @@ local function run()
 		local queue = {}
 		local visited = {}
 		for _, root in ipairs(roots) do
-			assert(root.Parent == nil and not visited[root])
+			assert(rootTargets[root] and usedTargets[root] and root.Parent == nil and not visited[root])
 			visited[root] = true
 			table.insert(queue, { node = root, depth = 1 })
 		end
@@ -534,6 +599,12 @@ local function run()
 		observe(entry.node:GetPropertyChangedSignal("Name"))
 		observe(entry.node:GetPropertyChangedSignal("Parent"))
 	end
+	if contentTargetIndex ~= nil then
+		local target = targets[contentTargetIndex]
+		for _, property in ipairs(contentProperties) do
+			observe(target:GetPropertyChangedSignal(property))
+		end
+	end
 	for _, node in ipairs({ storage, marker }) do
 		observe(node:GetPropertyChangedSignal("Name"))
 		observe(node:GetPropertyChangedSignal("Parent"))
@@ -551,6 +622,15 @@ local function run()
 			assert(record.class == other.class and record.name == other.name)
 		end
 	end
+	local originalEmptyContents = emptyContents()
+	local function compareEmptyContents(current)
+		assert(#originalEmptyContents == #current)
+		for index, observation in ipairs(originalEmptyContents) do
+			local other = current[index]
+			assert(observation.targetId == other.targetId and observation.property == other.property)
+			assert(observation.sourceType == other.sourceType)
+		end
+	end
 	checkCurrent()
 	task.wait()
 	local frozen = snapshot()
@@ -558,11 +638,20 @@ local function run()
 	checkFrozen = function()
 		checkCurrent()
 		compare(frozen, snapshot())
+		local current = emptyContents()
+		compareEmptyContents(current)
 		checkCurrent()
+		return current
 	end
 	checkFrozen()
 	response.stage = "selected-constructed"
-	response.construction = { before = before, after = after, frozen = frozen, outcomes = outcomes }
+	response.construction = {
+		before = before,
+		after = after,
+		frozen = frozen,
+		outcomes = outcomes,
+		emptyContents = originalEmptyContents,
+	}
 	local reply = post(response, MAX_BODY, true)
 	-- An HTTP acknowledgement alone is not serialization authority. Rust must persist
 	-- ORIGINAL before returning this exact, small, session-bound instruction object.
@@ -619,9 +708,12 @@ local function run()
 		if os.clock() >= saveDeadline then
 			break
 		end
+		local currentEmptyContents
 		if not invalidated then
-			local current = pcall(checkFrozen)
-			if not current then
+			local current, observations = pcall(checkFrozen)
+			if current then
+				currentEmptyContents = observations
+			else
 				invalidated = true
 			end
 		end
@@ -630,6 +722,7 @@ local function run()
 			session = SESSION,
 			stage = if invalidated then "invalidated" else "frozen",
 			version = response.version,
+			emptyContents = currentEmptyContents,
 		}
 		local body = HttpService:JSONEncode(status)
 		assert(#body <= 4096 and os.clock() < saveDeadline)

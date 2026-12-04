@@ -14,13 +14,13 @@ use anyhow::{bail, ensure, Context};
 use clap::Parser;
 use rbx_dom_weak::{Instance as DomInstance, WeakDom};
 use rbx_reflection::{DefaultCaptureStatus, ReflectionDatabase};
-use rbx_types::{Ref, Variant};
+use rbx_types::{ContentType, Ref, Variant};
 use roblox_install::RobloxStudio;
 use serde::{Deserialize, Serialize};
 use tempfile::{tempdir, Builder, NamedTempFile};
 
 use crate::{
-    api_dump::{Dump, DumpClassMember, FunctionReturnType, Tag},
+    api_dump::{Dump, DumpClassMember, FunctionReturnType, Security, Tag, ValueCategory},
     defaults::{
         apply_selected_defaults, default_instances, is_selected_default, is_session_marker,
         SESSION_MARKER_NAME,
@@ -428,6 +428,110 @@ impl SerializationContract {
     }
 }
 
+fn material_content_properties(dump: &Dump) -> anyhow::Result<Vec<String>> {
+    let mut classes = dump
+        .classes
+        .iter()
+        .filter(|class| class.name == "MaterialVariant");
+    let class = classes
+        .next()
+        .context("Missing MaterialVariant API class")?;
+    ensure!(
+        classes.next().is_none(),
+        "Duplicate MaterialVariant API class"
+    );
+    let mut enums = dump
+        .enums
+        .iter()
+        .filter(|item| item.name == "ContentSourceType");
+    let source_type = enums.next().context("Missing ContentSourceType API enum")?;
+    ensure!(
+        enums.next().is_none(),
+        "Duplicate ContentSourceType API enum"
+    );
+    ensure!(
+        source_type
+            .items
+            .iter()
+            .filter(|item| item.name == "None")
+            .count()
+            == 1,
+        "ContentSourceType must define exactly one None item",
+    );
+    let mut properties = BTreeSet::new();
+    for member in &class.members {
+        let DumpClassMember::Property(property) = member else {
+            continue;
+        };
+        if property.value_type.name != "Content" {
+            continue;
+        }
+        ensure!(
+            matches!(property.value_type.category, ValueCategory::DataType),
+            "MaterialVariant Content property has an unexpected API category",
+        );
+        if !property.serialization.can_save {
+            continue;
+        }
+        if !property.serialization.can_load
+            || !matches!(
+                property.security.read,
+                Security::None | Security::PluginSecurity
+            )
+            || property
+                .tags
+                .iter()
+                .any(|tag| matches!(tag, Tag::Regular(name) if name == "NotScriptable"))
+        {
+            continue;
+        }
+        ensure!(
+            bounded_api_identifier(&property.name, MAX_CLASS_NAME)
+                && properties.insert(property.name.clone()),
+            "MaterialVariant Content property is invalid or duplicated",
+        );
+    }
+    ensure!(
+        !properties.is_empty() && properties.len() <= 32,
+        "MaterialVariant Content property count exceeds the supported proof bounds",
+    );
+    Ok(properties.into_iter().collect())
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct EmptyContentObservation {
+    target_id: usize,
+    property: String,
+    source_type: String,
+}
+
+fn validate_empty_content_observations(
+    evidence: &ConstructionEvidence,
+    properties: &[String],
+) -> anyhow::Result<()> {
+    ensure!(
+        evidence.empty_contents.len() <= properties.len(),
+        "Empty Content evidence exceeds its authorized property count",
+    );
+    let mut observed = BTreeSet::new();
+    for observation in &evidence.empty_contents {
+        ensure!(
+            observation.source_type == "None"
+                && properties.contains(&observation.property)
+                && observed.insert(observation.property.as_str()),
+            "Empty Content evidence has an unsupported kind or unproved property",
+        );
+        ensure!(
+            evidence.outcomes.iter().any(|outcome| {
+                outcome.class == "MaterialVariant" && outcome.target_id == observation.target_id
+            }),
+            "Empty Content evidence does not identify the selected MaterialVariant",
+        );
+    }
+    Ok(())
+}
+
 fn pilot_plan(
     metadata: &ClassMetadata,
     contract: &SerializationContract,
@@ -466,6 +570,18 @@ fn pilot_plan(
             name: "RbxDomCapture_ParticleEmitter",
             parent: 1,
         },
+        ConstructionRequest {
+            class: "ModuleScript",
+            operation: ConstructionOperation::New,
+            name: "RbxDomCapture_ModuleScript",
+            parent: 0,
+        },
+        ConstructionRequest {
+            class: "MaterialVariant",
+            operation: ConstructionOperation::New,
+            name: "RbxDomCapture_MaterialVariant",
+            parent: 0,
+        },
     ];
     for request in &plan {
         ensure!(
@@ -499,12 +615,13 @@ struct ConstructionOutcome {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ConstructionEvidence {
     before: Vec<ConstructionNode>,
     after: Vec<ConstructionNode>,
     frozen: Vec<ConstructionNode>,
     outcomes: Vec<ConstructionOutcome>,
+    empty_contents: Vec<EmptyContentObservation>,
 }
 
 impl ConstructionEvidence {
@@ -676,25 +793,28 @@ fn construction_inventory(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct FrozenResponse {
     session: String,
     fixture: String,
     version: [u32; 4],
     stage: String,
+    empty_contents: Vec<EmptyContentObservation>,
 }
 
 fn validate_frozen_response(
     body: &[u8],
     session: &FixtureSession,
     version: [u32; 4],
+    empty_contents: &[EmptyContentObservation],
 ) -> anyhow::Result<()> {
     let response: FrozenResponse = serde_json::from_slice(body)?;
     ensure!(
         response.session == session.nonce
             && response.fixture == session.fixture
             && response.version == version
-            && response.stage == "frozen",
+            && response.stage == "frozen"
+            && response.empty_contents == empty_contents,
         "Frozen construction guard refused the fixture or observed structural drift",
     );
     Ok(())
@@ -712,6 +832,7 @@ fn run_construction_pilot(
     // dump was independently byte-verified against the selected installation. Refuse
     // incomplete signature evidence before planning, writing or launching this fixture.
     let contract = SerializationContract::from_dump(dump)?;
+    let content_properties = material_content_properties(dump)?;
     let evidence_path = output.with_extension("construction.json");
     ensure_output_absent(&evidence_path)?;
     let plan = pilot_plan(preflight, &contract)?;
@@ -729,6 +850,7 @@ fn run_construction_pilot(
         &names,
         Some(&plan),
         Some(&contract),
+        Some(&content_properties),
     )?;
     check_cancelled()?;
     let mut child = OwnedChild(
@@ -757,6 +879,7 @@ fn run_construction_pilot(
                 &original,
                 &plan,
                 &contract,
+                &content_properties,
                 dump,
                 session,
                 preflight,
@@ -765,7 +888,10 @@ fn run_construction_pilot(
         },
     )?;
     // The response is written only after validation and exclusive ORIGINAL publication.
-    println!("Frozen ORIGINAL for owned selected pilot \"{}\" in process {}. Awaiting native bytes without saving the document.", path.display(), child.0.id());
+    println!(
+        "Frozen ORIGINAL for owned selected pilot \"{}\" in process {}. Evidence file \"{}\". Awaiting native bytes without saving the document.",
+        path.display(), child.0.id(), evidence_path.display(),
+    );
     std::io::stdout().flush()?;
     let deadline = Instant::now() + SAVE_TIMEOUT;
     let mut stream = accept_plugin_request(&injector.listener, &mut child, deadline)?;
@@ -785,7 +911,7 @@ fn run_construction_pilot(
     for _ in 0..2 {
         let mut stream = accept_plugin_request(&injector.listener, &mut child, deadline)?;
         read_plugin_message(&mut stream, deadline, |body| {
-            validate_frozen_response(body, session, metadata.version)
+            validate_frozen_response(body, session, metadata.version, &manifest.empty_contents)
         })?;
     }
     child.ensure_running()?;
@@ -826,6 +952,7 @@ fn prepare_selected_capture(
     original: &[u8],
     plan: &[ConstructionRequest],
     contract: &SerializationContract,
+    content_properties: &[String],
     dump: &Dump,
     session: &FixtureSession,
     preflight: &ClassMetadata,
@@ -849,7 +976,13 @@ fn prepare_selected_capture(
         "Public metadata does not authorize the proven selected serialization contract"
     );
     let inventory = evidence.validate(plan, dump)?;
+    ensure!(
+        content_properties == material_content_properties(dump)?,
+        "Content properties do not match the selected API evidence",
+    );
+    validate_empty_content_observations(&evidence, content_properties)?;
     let mut manifest = FixtureManifest::from_original(original, dump)?;
+    manifest.empty_contents = evidence.empty_contents.clone();
     manifest.inventory = inventory;
     manifest.classes = plan
         .iter()
@@ -874,7 +1007,8 @@ fn prepare_selected_capture(
     }
     let envelope: serde_json::Value = serde_json::from_slice(body)?;
     let evidence_bytes = serde_json::to_vec_pretty(&serde_json::json!({
-        "plan": plan, "serializationContract": contract, "original": envelope,
+        "plan": plan, "serializationContract": contract,
+        "contentProperties": content_properties, "original": envelope,
     }))?;
     let instruction = serde_json::to_vec(&serde_json::json!({
         "action": "serialize-selected", "session": session.nonce, "fixture": session.fixture,
@@ -957,6 +1091,7 @@ struct FixtureManifest {
     classes: HashSet<String>,
     source_classes: HashSet<String>,
     target_paths: BTreeMap<String, Vec<(String, String)>>,
+    empty_contents: Vec<EmptyContentObservation>,
 }
 
 impl FixtureManifest {
@@ -988,6 +1123,7 @@ impl FixtureManifest {
                 .collect(),
             source_classes,
             target_paths: BTreeMap::new(),
+            empty_contents: Vec::new(),
         })
     }
 
@@ -1029,6 +1165,27 @@ impl FixtureManifest {
                 Ok(current)
             })
             .collect()
+    }
+
+    fn empty_content_defaults(&self, tree: &WeakDom) -> anyhow::Result<HashSet<(Ref, String)>> {
+        let instances = self.capture_instances(tree)?;
+        let mut allowed = HashSet::new();
+        for observation in &self.empty_contents {
+            let target = instances
+                .iter()
+                .find(|instance| instance.class == "MaterialVariant")
+                .context("Empty Content evidence has no selected MaterialVariant")?;
+            ensure!(
+                observation.source_type == "None"
+                    && matches!(
+                        target.properties.get(&observation.property.as_str().into()),
+                        Some(Variant::Content(value)) if matches!(value.value(), ContentType::None)
+                    )
+                    && allowed.insert((target.referent(), observation.property.clone())),
+                "Native Content does not match its original empty-value evidence",
+            );
+        }
+        Ok(allowed)
     }
 
     fn inventory_mismatch_summary(&self, observed: &FixtureInstance) -> String {
@@ -1145,6 +1302,7 @@ fn validate_native_save(
 }
 
 fn validate_native_tree(tree: &WeakDom, manifest: &FixtureManifest) -> anyhow::Result<()> {
+    manifest.empty_content_defaults(tree)?;
     let inventory = FixtureInstance::inventory(tree, tree.root());
     ensure!(
         inventory == manifest.inventory,
@@ -1378,7 +1536,8 @@ impl StudioInfo {
         // Incidental descendants remain inventory only, even when their class matches.
         validate_native_tree(&capture.tree, &capture.manifest)?;
         let instances = capture.manifest.capture_instances(&capture.tree)?;
-        apply_selected_defaults(database, &instances)
+        let empty_contents = capture.manifest.empty_content_defaults(&capture.tree)?;
+        apply_selected_defaults(database, &instances, &empty_contents)
     }
 }
 
@@ -1701,7 +1860,7 @@ impl PluginInjector {
         session: &FixtureSession,
         expected_names: &[&str],
     ) -> anyhow::Result<Self> {
-        Self::start_with_plan(plugins_path, session, expected_names, None, None)
+        Self::start_with_plan(plugins_path, session, expected_names, None, None, None)
     }
 
     fn start_with_plan(
@@ -1710,6 +1869,7 @@ impl PluginInjector {
         expected_names: &[&str],
         plan: Option<&[ConstructionRequest]>,
         contract: Option<&SerializationContract>,
+        content_properties: Option<&[String]>,
     ) -> anyhow::Result<Self> {
         ensure!(
             plan.is_some() == contract.is_some(),
@@ -1720,9 +1880,14 @@ impl PluginInjector {
         listener.set_nonblocking(true)?;
         let endpoint = format!("http://{}{RESPONSE_ROUTE}", listener.local_addr()?);
         let source = match plan {
-            Some(plan) => {
-                plugin_source_for(&endpoint, session, expected_names, Some(plan), contract)
-            }
+            Some(plan) => plugin_source_for(
+                &endpoint,
+                session,
+                expected_names,
+                Some(plan),
+                contract,
+                content_properties,
+            ),
             None => plugin_source(&endpoint, session, expected_names),
         }?;
         let mut plugin = Builder::new()
@@ -1773,7 +1938,7 @@ fn plugin_source(
     session: &FixtureSession,
     expected_names: &[&str],
 ) -> anyhow::Result<String> {
-    plugin_source_for(endpoint, session, expected_names, None, None)
+    plugin_source_for(endpoint, session, expected_names, None, None, None)
 }
 
 fn plugin_source_for(
@@ -1782,11 +1947,33 @@ fn plugin_source_for(
     expected_names: &[&str],
     plan: Option<&[ConstructionRequest]>,
     contract: Option<&SerializationContract>,
+    content_properties: Option<&[String]>,
 ) -> anyhow::Result<String> {
     ensure!(
         plan.is_some() == contract.is_some(),
         "Selected construction plan and serialization proof must be supplied together"
     );
+    let material_count = plan
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.class == "MaterialVariant")
+        .count();
+    ensure!(
+        material_count <= 1 && (material_count == 1) == content_properties.is_some(),
+        "MaterialVariant selection requires its exact Content property proof",
+    );
+    if let Some(properties) = content_properties {
+        let unique: BTreeSet<_> = properties.iter().collect();
+        ensure!(
+            !properties.is_empty()
+                && properties.len() <= 32
+                && unique.len() == properties.len()
+                && properties
+                    .iter()
+                    .all(|name| bounded_api_identifier(name, MAX_CLASS_NAME)),
+            "MaterialVariant Content properties are invalid or outside their proof bounds",
+        );
+    }
     // Encode every UTF-8 byte as a fixed-width Luau escape. JSON escaping is not a Luau
     // string literal contract, especially for control characters and Unicode escapes.
     fn literal(value: &str) -> String {
@@ -1825,6 +2012,12 @@ fn plugin_source_for(
         })
         .collect::<Vec<_>>()
         .join(",");
+    let content_properties = content_properties
+        .unwrap_or_default()
+        .iter()
+        .map(|name| literal(name))
+        .collect::<Vec<_>>()
+        .join(",");
     let capabilities = PUBLIC_CAPABILITIES
         .iter()
         .map(|name| literal(name))
@@ -1843,6 +2036,7 @@ fn plugin_source_for(
     Ok(format!(
         "local MODE = {mode}\nlocal CONSTRUCTION_PLAN = {{{operations}}}\n\
          local SERIALIZATION_CONTRACT = {serialization_contract}\n\
+         local CONTENT_PROPERTIES = {{{content_properties}}}\n\
          local PUBLIC_CAPABILITIES = {{{capabilities}}}\nlocal SAVE_TIMEOUT = {save_timeout}\n\
          local MAX_CONSTRUCTION_NODES = {MAX_CONSTRUCTION_NODES}\n\
          local MAX_CONSTRUCTION_DEPTH = {MAX_CONSTRUCTION_DEPTH}\n\
@@ -2018,6 +2212,230 @@ fn read_before(
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "Requires an installed Studio and an owned unpublished Edit fixture"]
+    fn native_material_content_changes_latch_after_restoration() -> anyhow::Result<()> {
+        super::super::install_cancellation_handler()?;
+        let api_dump = PathBuf::from(std::env::var_os("RBX_REFLECTOR_GUARD_API_DUMP").context(
+            "Set RBX_REFLECTOR_GUARD_API_DUMP to a dump from the selected installation",
+        )?);
+        let evidence = PathBuf::from(
+            std::env::var_os("RBX_REFLECTOR_GUARD_EVIDENCE_DIR").context(
+                "Set RBX_REFLECTOR_GUARD_EVIDENCE_DIR to an existing exclusive evidence directory",
+            )?,
+        );
+        ensure!(evidence.is_dir(), "Guard evidence directory must exist");
+        let installation = roblox_install::RobloxStudio::locate()?;
+        let application = studio_application_path(&installation)?;
+        let plugins = super::super::studio_plugins_directory(&installation, None)?;
+        let directory = tempfile::tempdir()?;
+        let fresh_path = directory.path().join("fresh-api-dump.json");
+        super::super::dump::DumpSubcommand {
+            output: fresh_path.clone(),
+        }
+        .run_with_studio(&installation)?;
+        let supplied = fs::read(api_dump)?;
+        let fresh = fs::read(fresh_path)?;
+        let dump = validate_dump_agreement(&supplied, &fresh)?;
+        let preflight = probe_class_metadata(directory.path(), &dump, &application, &plugins)?;
+        let contract = SerializationContract::from_dump(&dump)?;
+        let plan = pilot_plan(&preflight, &contract)?;
+        let properties = material_content_properties(&dump)?;
+        let names: Vec<_> = preflight
+            .classes
+            .keys()
+            .chain(preflight.unavailable.iter())
+            .map(String::as_str)
+            .collect();
+        let mutation = r#"
+            do
+                local target = targets[contentTargetIndex]
+                local property = contentProperties[1]
+                local original = target[property]
+                assert(original.SourceType == Enum.ContentSourceType.None)
+                target[property] = Content.fromUri("rbxasset://guard-probe")
+                task.wait()
+                target[property] = original
+                task.wait()
+                assert(target[property].SourceType == Enum.ContentSourceType.None)
+                TEST_MUTATION_REACHED = true
+            end
+        "#;
+        for (scenario, anchor) in [
+            (
+                "original-ack",
+                "assert(instruction.session == SESSION and instruction.fixture == FIXTURE)",
+            ),
+            (
+                "native-return",
+                "local native = SerializationService:SerializeInstancesAsync(roots)",
+            ),
+            (
+                "first-guard",
+                "assert(type(uploaded) == \"table\" and uploaded.Success == true)",
+            ),
+            (
+                "second-guard",
+                "\n\t\tHttpService:PostAsync(ENDPOINT, body, Enum.HttpContentType.ApplicationJson)",
+            ),
+        ] {
+            let session = FixtureSession::new();
+            let path = directory.path().join(&session.fixture);
+            let original = metadata_probe_xml(&session);
+            fs::write(&path, &original)?;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let endpoint = format!("http://{}{RESPONSE_ROUTE}", listener.local_addr()?);
+            let mut source = plugin_source_for(
+                &endpoint,
+                &session,
+                &names,
+                Some(&plan),
+                Some(&contract),
+                Some(&properties),
+            )?;
+            assert_eq!(source.matches(anchor).count(), 1);
+            source = source.replacen(anchor, &format!("{anchor}\n{mutation}"), 1);
+            let latch = "assert(not invalidated)";
+            assert_eq!(source.matches(latch).count(), 1);
+            source = source.replacen(
+                latch,
+                "if invalidated then TEST_LATCH_DETECTED = true end\nassert(not invalidated)",
+                1,
+            );
+            let completion = "local ok = pcall(run)";
+            assert_eq!(source.matches(completion).count(), 1);
+            source = source.replacen(
+                completion,
+                r#"
+                local ok = pcall(run)
+                if not ok and TEST_MUTATION_REACHED and TEST_LATCH_DETECTED then
+                    local http = game:GetService("HttpService")
+                    http:PostAsync(ENDPOINT, http:JSONEncode({
+                        fixture = FIXTURE, session = SESSION, stage = "test-refused",
+                        restored = true, latched = true,
+                    }), Enum.HttpContentType.ApplicationJson)
+                end
+            "#,
+                1,
+            );
+            source.insert_str(
+                0,
+                "local TEST_MUTATION_REACHED = false\nlocal TEST_LATCH_DETECTED = false\n",
+            );
+            let mut plugin = Builder::new()
+                .prefix("RbxDomDefaultsPlace-")
+                .suffix(".lua")
+                .tempfile_in(&plugins)?;
+            plugin.write_all(source.as_bytes())?;
+            plugin.flush()?;
+            let mut child = OwnedChild(
+                Command::new(&application)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .arg(&path)
+                    .spawn()?,
+            );
+            println!(
+                "Launched Studio process {} for owned negative fixture \"{}\".",
+                child.0.id(),
+                path.display()
+            );
+            std::io::stdout().flush()?;
+            let deadline = Instant::now() + RESPONSE_TIMEOUT;
+            let mut stream = accept_plugin_request(&listener, &mut child, deadline)?;
+            let original_path = evidence.join(format!("{scenario}.original.json"));
+            let (metadata, manifest) = read_plugin_request(
+                &mut stream,
+                deadline,
+                RESPONSE_ROUTE,
+                MAX_BODY,
+                |_, body| {
+                    prepare_selected_capture(
+                        &body,
+                        original.as_bytes(),
+                        &plan,
+                        &contract,
+                        &properties,
+                        &dump,
+                        &session,
+                        &preflight,
+                        &original_path,
+                    )
+                },
+            )?;
+            let deadline = Instant::now() + SAVE_TIMEOUT;
+            let transfers_native = scenario == "first-guard" || scenario == "second-guard";
+            if transfers_native {
+                let mut stream = accept_plugin_request(&listener, &mut child, deadline)?;
+                read_plugin_request(
+                    &mut stream,
+                    deadline,
+                    NATIVE_ROUTE,
+                    MAX_NATIVE_SAVE_BYTES as usize,
+                    |headers, body| {
+                        validate_native_headers(headers, &session)?;
+                        validate_selected_native(&body, &manifest)?;
+                        Ok(((), Vec::new()))
+                    },
+                )?;
+            }
+            if scenario == "second-guard" {
+                let mut stream = accept_plugin_request(&listener, &mut child, deadline)?;
+                read_plugin_message(&mut stream, deadline, |body| {
+                    validate_frozen_response(
+                        body,
+                        &session,
+                        metadata.version,
+                        &manifest.empty_contents,
+                    )
+                })?;
+            }
+            let mut stream = accept_plugin_request(&listener, &mut child, deadline)?;
+            read_plugin_message(&mut stream, deadline, |body| {
+                let response: serde_json::Value = serde_json::from_slice(body)?;
+                ensure!(
+                    response["session"] == session.nonce && response["fixture"] == session.fixture,
+                    "Negative guard response has the wrong fixture identity"
+                );
+                if transfers_native {
+                    ensure!(
+                        response["stage"] == "invalidated",
+                        "Restored Content cleared its latch"
+                    );
+                } else {
+                    ensure!(
+                        response["stage"] == "test-refused"
+                            && response["latched"] == true
+                            && response["restored"] == true,
+                        "Expected a restored, latched refusal"
+                    );
+                }
+                ensure!(
+                    validate_frozen_response(
+                        body,
+                        &session,
+                        metadata.version,
+                        &manifest.empty_contents
+                    )
+                    .is_err(),
+                    "Negative guard must not be accepted"
+                );
+                Ok(())
+            })?;
+            let result = serde_json::to_vec_pretty(&serde_json::json!({
+                "scenario": scenario, "fixture": session.fixture, "session": session.nonce,
+                "pid": child.0.id(), "restoredContentRejected": true,
+                "nativeTransferredForValidationOnly": transfers_native,
+                "acceptedDefaultsPublished": false,
+            }))?;
+            publish_native_save(&result, &evidence.join(format!("{scenario}.result.json")))?;
+            drop(child);
+            drop(plugin);
+        }
+        Ok(())
+    }
+
     fn serialization_dump() -> serde_json::Value {
         serde_json::json!({
             "Classes": [{
@@ -2051,9 +2469,11 @@ mod tests {
             record("Part", true, true, false),
             record("Model", true, true, false),
             record("ParticleEmitter", true, true, false),
+            record("ModuleScript", true, true, false),
+            record("MaterialVariant", true, true, false),
         ]))
         .unwrap();
-        assert_eq!(pilot_plan(&metadata, &contract).unwrap().len(), 4);
+        assert_eq!(pilot_plan(&metadata, &contract).unwrap().len(), 6);
         let part = metadata.classes.get_mut("Part").unwrap();
         part.constructible = false;
         part.service = true;
@@ -2063,6 +2483,39 @@ mod tests {
         part.new_requirements = vec!["RobloxScript".into()];
         assert!(pilot_plan(&metadata, &contract).is_err());
         assert!(metadata.permits_operation("Part", &ConstructionOperation::Service));
+    }
+
+    fn material_capture_dump() -> Dump {
+        let mut dump = dump_with_names(&[
+            "Camera",
+            "Model",
+            "Part",
+            "StringValue",
+            "ParticleEmitter",
+            "ModuleScript",
+            "MaterialVariant",
+        ]);
+        dump.classes
+            .iter_mut()
+            .find(|class| class.name == "MaterialVariant")
+            .unwrap()
+            .members
+            .push(
+                serde_json::from_value(serde_json::json!({
+                    "MemberType": "Property", "Name": "MetalnessMapContent",
+                    "ValueType": {"Category": "DataType", "Name": "Content"},
+                    "Serialization": {"CanLoad": true, "CanSave": true},
+                    "Security": {"Read": "None", "Write": "None"},
+                }))
+                .unwrap(),
+            );
+        dump.enums.push(
+            serde_json::from_value(serde_json::json!({
+                "Name": "ContentSourceType", "Items": [{"Name": "None", "Value": 0}],
+            }))
+            .unwrap(),
+        );
+        dump
     }
 
     fn pilot_evidence() -> ConstructionEvidence {
@@ -2077,6 +2530,8 @@ mod tests {
                 {"id":3,"parent":1,"class":"Model","name":"RbxDomCapture_Model"},
                 {"id":6,"parent":3,"class":"Camera","name":"Camera"},
                 {"id":4,"parent":1,"class":"StringValue","name":"RbxDomCapture_StringValue"},
+                {"id":7,"parent":1,"class":"ModuleScript","name":"RbxDomCapture_ModuleScript"},
+                {"id":8,"parent":1,"class":"MaterialVariant","name":"RbxDomCapture_MaterialVariant"},
             ],
             "frozen": [
                 {"id":1,"parent":0,"class":"DataModel","name":"DataModel"},
@@ -2085,14 +2540,126 @@ mod tests {
                 {"id":3,"parent":1,"class":"Model","name":"RbxDomCapture_Model"},
                 {"id":6,"parent":3,"class":"Camera","name":"Camera"},
                 {"id":4,"parent":1,"class":"StringValue","name":"RbxDomCapture_StringValue"},
+                {"id":7,"parent":1,"class":"ModuleScript","name":"RbxDomCapture_ModuleScript"},
+                {"id":8,"parent":1,"class":"MaterialVariant","name":"RbxDomCapture_MaterialVariant"},
             ],
             "outcomes": [
                 {"class":"Part","operation":"new","name":"RbxDomCapture_Part","parentId":1,"targetId":2,"existed":false,"status":"accepted"},
                 {"class":"Model","operation":"new","name":"RbxDomCapture_Model","parentId":1,"targetId":3,"existed":false,"status":"accepted"},
                 {"class":"StringValue","operation":"new","name":"RbxDomCapture_StringValue","parentId":1,"targetId":4,"existed":false,"status":"accepted"},
                 {"class":"ParticleEmitter","operation":"new","name":"RbxDomCapture_ParticleEmitter","parentId":2,"targetId":5,"existed":false,"status":"accepted"},
+                {"class":"ModuleScript","operation":"new","name":"RbxDomCapture_ModuleScript","parentId":1,"targetId":7,"existed":false,"status":"accepted"},
+                {"class":"MaterialVariant","operation":"new","name":"RbxDomCapture_MaterialVariant","parentId":1,"targetId":8,"existed":false,"status":"accepted"},
             ],
+            "emptyContents": [],
         })).unwrap()
+    }
+
+    #[test]
+    fn material_content_proof_requires_bounded_readable_serialized_api_properties() {
+        assert_eq!(
+            material_content_properties(&material_capture_dump()).unwrap(),
+            ["MetalnessMapContent"]
+        );
+        let mut dump = material_capture_dump();
+        let material = dump
+            .classes
+            .iter_mut()
+            .find(|class| class.name == "MaterialVariant")
+            .unwrap();
+        material.members.push(
+            serde_json::from_value(serde_json::json!({
+                "MemberType": "Property", "Name": "TexturePackContent",
+                "ValueType": {"Category": "DataType", "Name": "Content"},
+                "Serialization": {"CanLoad": true, "CanSave": true},
+                "Security": {"Read": "None", "Write": "None"},
+                "Tags": ["Hidden", "NotScriptable"],
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            material_content_properties(&dump).unwrap(),
+            ["MetalnessMapContent"]
+        );
+        let mut evidence = pilot_evidence();
+        evidence.empty_contents.push(EmptyContentObservation {
+            target_id: 8,
+            property: "TexturePackContent".into(),
+            source_type: "None".into(),
+        });
+        assert!(validate_empty_content_observations(
+            &evidence,
+            &material_content_properties(&dump).unwrap()
+        )
+        .is_err());
+        for change in [
+            "elevated",
+            "not-scriptable",
+            "not-loadable",
+            "duplicate",
+            "missing-enum",
+        ] {
+            let mut dump = material_capture_dump();
+            if change == "missing-enum" {
+                dump.enums.clear();
+            } else {
+                let material = dump
+                    .classes
+                    .iter_mut()
+                    .find(|class| class.name == "MaterialVariant")
+                    .unwrap();
+                if change == "duplicate" {
+                    let property = material_capture_dump()
+                        .classes
+                        .into_iter()
+                        .find(|class| class.name == "MaterialVariant")
+                        .unwrap()
+                        .members
+                        .remove(0);
+                    material.members.push(property);
+                } else {
+                    let DumpClassMember::Property(property) = &mut material.members[0] else {
+                        unreachable!()
+                    };
+                    match change {
+                        "elevated" => property.security.read = Security::RobloxScriptSecurity,
+                        "not-scriptable" => {
+                            property.tags.push(Tag::Regular("NotScriptable".into()))
+                        }
+                        "not-loadable" => property.serialization.can_load = false,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            assert!(material_content_properties(&dump).is_err(), "{change}");
+        }
+    }
+
+    #[test]
+    fn empty_content_observations_refuse_unselected_targets_and_unproved_properties() {
+        let properties = material_content_properties(&material_capture_dump()).unwrap();
+        let original = EmptyContentObservation {
+            target_id: 8,
+            property: "MetalnessMapContent".into(),
+            source_type: "None".into(),
+        };
+        let mut evidence = pilot_evidence();
+        evidence.empty_contents = vec![original.clone()];
+        validate_empty_content_observations(&evidence, &properties).unwrap();
+        for change in ["target", "property", "object", "duplicate"] {
+            evidence.empty_contents = vec![original.clone()];
+            match change {
+                "target" => evidence.empty_contents[0].target_id = 2,
+                "property" => evidence.empty_contents[0].property = "UnprovedContent".into(),
+                "object" => evidence.empty_contents[0].source_type = "Object".into(),
+                "duplicate" => evidence.empty_contents.push(original.clone()),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_empty_content_observations(&evidence, &properties).is_err(),
+                "{change}"
+            );
+        }
     }
 
     #[test]
@@ -2105,10 +2672,12 @@ mod tests {
             record("Part", true, true, false),
             record("Model", true, true, false),
             record("ParticleEmitter", true, true, false),
+            record("ModuleScript", true, true, false),
+            record("MaterialVariant", true, true, false),
         ]))
         .unwrap();
         let plan = pilot_plan(&metadata, &contract).unwrap();
-        let dump = dump_with_names(&["Camera", "Model", "StringValue", "Part", "ParticleEmitter"]);
+        let dump = material_capture_dump();
         let evidence = pilot_evidence();
         let inventory = evidence.validate(&plan, &dump).unwrap();
         assert!(inventory
@@ -2154,13 +2723,16 @@ mod tests {
             record("Part", true, true, false),
             record("Model", true, true, false),
             record("ParticleEmitter", true, true, false),
+            record("ModuleScript", true, true, false),
+            record("MaterialVariant", true, true, false),
         ]);
         envelope["construction"] = serde_json::to_value(pilot_evidence()).unwrap();
         let preflight =
             ClassMetadata::from_response(serde_json::from_value(envelope.clone()).unwrap())
                 .unwrap();
         let plan = pilot_plan(&preflight, &contract).unwrap();
-        let dump = dump_with_names(&["Camera", "Model", "Part", "StringValue", "ParticleEmitter"]);
+        let dump = material_capture_dump();
+        let content_properties = material_content_properties(&dump).unwrap();
         let directory = tempdir().unwrap();
         let output = directory.path().join("original.json");
         let original = metadata_probe_xml(&session);
@@ -2170,6 +2742,7 @@ mod tests {
             original.as_bytes(),
             &plan,
             &contract,
+            &content_properties,
             &dump,
             &session,
             &preflight,
@@ -2194,13 +2767,14 @@ mod tests {
                 "action": "serialize-selected", "session": session.nonce, "fixture": session.fixture,
             })
         );
-        assert_eq!(manifest.target_paths.len(), 4);
+        assert_eq!(manifest.target_paths.len(), 6);
         assert!(!manifest.classes.contains("Camera"));
         assert!(prepare_selected_capture(
             &body,
             original.as_bytes(),
             &plan,
             &contract,
+            &content_properties,
             &dump,
             &session,
             &preflight,
@@ -2219,6 +2793,7 @@ mod tests {
             original.as_bytes(),
             &plan,
             &contract,
+            &content_properties,
             &dump,
             &session,
             &preflight,
@@ -2235,6 +2810,7 @@ mod tests {
             original.as_bytes(),
             &plan,
             &contract,
+            &content_properties,
             &dump,
             &session,
             &refused_preflight,
@@ -2249,6 +2825,7 @@ mod tests {
             original.as_bytes(),
             &plan,
             &contract,
+            &content_properties,
             &dump,
             &session,
             &preflight,
@@ -2495,19 +3072,21 @@ mod tests {
         let session = FixtureSession::new();
         let mut response = serde_json::json!({
             "session": session.nonce, "fixture": session.fixture,
-            "version": [1,2,3,4], "stage": "frozen",
+            "version": [1,2,3,4], "stage": "frozen", "emptyContents": [],
         });
         assert!(validate_frozen_response(
             &serde_json::to_vec(&response).unwrap(),
             &session,
-            [1, 2, 3, 4]
+            [1, 2, 3, 4],
+            &[],
         )
         .is_ok());
         response["stage"] = serde_json::json!("invalidated");
         assert!(validate_frozen_response(
             &serde_json::to_vec(&response).unwrap(),
             &session,
-            [1, 2, 3, 4]
+            [1, 2, 3, 4],
+            &[],
         )
         .is_err());
         response["stage"] = serde_json::json!("frozen");
@@ -2515,9 +3094,68 @@ mod tests {
         assert!(validate_frozen_response(
             &serde_json::to_vec(&response).unwrap(),
             &session,
-            [1, 2, 3, 4]
+            [1, 2, 3, 4],
+            &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn frozen_content_guards_require_the_original_property_observations() {
+        let session = FixtureSession::new();
+        let original = [EmptyContentObservation {
+            target_id: 8,
+            property: "MetalnessMapContent".into(),
+            source_type: "None".into(),
+        }];
+        let body = serde_json::json!({
+            "session": session.nonce, "fixture": session.fixture, "version": [1, 2, 3, 4],
+            "stage": "frozen", "emptyContents": original,
+        });
+        validate_frozen_response(
+            &serde_json::to_vec(&body).unwrap(),
+            &session,
+            [1, 2, 3, 4],
+            &original,
+        )
+        .unwrap();
+        for change in [
+            "missing",
+            "target",
+            "property",
+            "kind",
+            "duplicate",
+            "version",
+            "session",
+        ] {
+            let mut changed = body.clone();
+            match change {
+                "missing" => {
+                    changed.as_object_mut().unwrap().remove("emptyContents");
+                }
+                "target" => changed["emptyContents"][0]["targetId"] = serde_json::json!(2),
+                "property" => {
+                    changed["emptyContents"][0]["property"] = serde_json::json!("UnprovedContent")
+                }
+                "kind" => changed["emptyContents"][0]["sourceType"] = serde_json::json!("Object"),
+                "duplicate" => {
+                    changed["emptyContents"] = serde_json::json!([original[0], original[0]])
+                }
+                "version" => changed["version"] = serde_json::json!([1, 2, 3, 5]),
+                "session" => changed["session"] = serde_json::json!("other"),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_frozen_response(
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &session,
+                    [1, 2, 3, 4],
+                    &original
+                )
+                .is_err(),
+                "{change}"
+            );
+        }
     }
 
     #[test]
@@ -2599,6 +3237,7 @@ mod tests {
                     vec![("StringValue".into(), "AuthorizedString".into())],
                 ),
             ]),
+            empty_contents: Vec::new(),
         };
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &tree, tree.root().children()).unwrap();
@@ -2665,6 +3304,81 @@ mod tests {
             database.classes["UnavailableClass"].default_capture,
             DefaultCaptureStatus::MetadataUnavailable
         );
+    }
+
+    #[test]
+    fn selected_material_none_defaults_require_matching_original_native_evidence() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Content;
+
+        for value in [
+            Content::none(),
+            Content::from_referent(Ref::none()),
+            Content::from_referent(Ref::new()),
+            Content::from_uri("rbxasset://authored"),
+        ] {
+            let expected = matches!(value.value(), ContentType::None);
+            let mut info = selected_test_capture();
+            let capture = info.selected_capture.as_mut().unwrap();
+            let root = capture.tree.root_ref();
+            let material = capture.tree.insert(
+                root,
+                InstanceBuilder::new("MaterialVariant")
+                    .with_name("AuthorizedMaterial")
+                    .with_property("Archivable", true)
+                    .with_property("MetalnessMapContent", value),
+            );
+            capture.manifest.inventory =
+                FixtureInstance::inventory(&capture.tree, capture.tree.root());
+            capture.manifest.classes.insert("MaterialVariant".into());
+            capture.manifest.target_paths.insert(
+                "MaterialVariant".into(),
+                vec![("MaterialVariant".into(), "AuthorizedMaterial".into())],
+            );
+            capture.manifest.empty_contents = vec![EmptyContentObservation {
+                target_id: 8,
+                property: "MetalnessMapContent".into(),
+                source_type: "None".into(),
+            }];
+            let mut native_bytes = Vec::new();
+            rbx_binary::to_writer(
+                &mut native_bytes,
+                &capture.tree,
+                capture.tree.root().children(),
+            )
+            .unwrap();
+            assert_eq!(
+                validate_selected_native(&native_bytes, &capture.manifest).is_ok(),
+                expected,
+                "Native Content must preserve its source discriminator"
+            );
+            let classes: Vec<_> = capture.manifest.classes.iter().cloned().collect();
+            let mut database = ReflectionDatabase::new();
+            for class in &classes {
+                database
+                    .classes
+                    .insert(class.as_str(), rbx_reflection::ClassDescriptor::new(class));
+            }
+            let before = serde_json::to_value(&database).unwrap();
+            let result = info.apply_selected_defaults(&mut database);
+            assert_eq!(result.is_ok(), expected);
+            if expected {
+                assert_eq!(
+                    database.classes["MaterialVariant"].default_properties["MetalnessMapContent"],
+                    Content::none().into()
+                );
+                let capture = info.selected_capture.as_ref().unwrap();
+                assert_eq!(
+                    capture
+                        .manifest
+                        .empty_content_defaults(&capture.tree)
+                        .unwrap(),
+                    HashSet::from([(material, "MetalnessMapContent".into())])
+                );
+            } else {
+                assert_eq!(serde_json::to_value(&database).unwrap(), before);
+            }
+        }
     }
 
     #[test]
@@ -3467,6 +4181,7 @@ mod tests {
             &["Part"],
             Some(&plan),
             Some(&contract),
+            None,
         )
         .unwrap();
         let escaped = |value: &str| {
@@ -3491,15 +4206,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [proof_line.as_str()]
         );
-        assert!(plugin_source_for("endpoint", &session, &["Part"], Some(&plan), None).is_err());
-        assert!(plugin_source_for("endpoint", &session, &["Part"], None, Some(&contract)).is_err());
+        assert!(
+            plugin_source_for("endpoint", &session, &["Part"], Some(&plan), None, None).is_err()
+        );
+        assert!(
+            plugin_source_for("endpoint", &session, &["Part"], None, Some(&contract), None)
+                .is_err()
+        );
         let directory = tempdir().unwrap();
         assert!(PluginInjector::start_with_plan(
             directory.path(),
             &session,
             &["Part"],
             Some(&plan),
-            None
+            None,
+            None,
         )
         .is_err());
         assert!(PluginInjector::start_with_plan(
@@ -3507,7 +4228,8 @@ mod tests {
             &session,
             &["Part"],
             None,
-            Some(&contract)
+            Some(&contract),
+            None,
         )
         .is_err());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{ensure, Context};
 use rbx_dom_weak::{Instance, WeakDom};
 use rbx_reflection::{DefaultCaptureStatus, ReflectionDatabase};
-use rbx_types::Variant;
+use rbx_types::{ContentType, Ref, Variant};
 
 pub(crate) const SESSION_MARKER_NAME: &str = "RbxDomDefaultsSession";
 
@@ -61,15 +61,48 @@ pub fn apply_defaults(
 }
 
 // The caller resolves exact authorized identities from its private accepted capture.
+// Empty Content attestations must come from original session/fixture/version-bound
+// observations, exact MaterialVariant target mapping, API-dump canonical readable
+// serialized Content properties, and successful native plus two post-byte guards.
 // Validate the whole collection before promoting or writing any class.
 pub(crate) fn apply_selected_defaults(
     database: &mut ReflectionDatabase,
     instances: &[&Instance],
+    empty_contents: &HashSet<(Ref, String)>,
 ) -> anyhow::Result<()> {
     ensure!(
         !instances.is_empty(),
         "Selected capture has no authorized targets"
     );
+    for (referent, name) in empty_contents {
+        let mut targets = instances
+            .iter()
+            .filter(|instance| instance.referent() == *referent);
+        let instance = targets
+            .next()
+            .context("Empty Content attestation target is missing from the selected capture")?;
+        ensure!(
+            targets.next().is_none(),
+            "Empty Content attestation target is duplicated in the selected capture"
+        );
+        ensure!(
+            instance.class == "MaterialVariant",
+            "Empty Content attestation target class {:?} is not MaterialVariant",
+            instance.class.as_str(),
+        );
+        ensure!(
+            matches!(instance.properties.get(&name.as_str().into()), Some(Variant::Content(content))
+                if matches!(content.value(), ContentType::None)),
+            "Empty Content attestation property {:?} is missing or is not ContentType::None",
+            name,
+        );
+    }
+    let include = |instance: &Instance, name: &str, value: &Variant| {
+        is_selected_default(name, value)
+            || (matches!(value, Variant::Content(content)
+                if matches!(content.value(), ContentType::None))
+                && empty_contents.contains(&(instance.referent(), name.to_owned())))
+    };
     for instance in instances {
         ensure!(
             database.classes.contains_key(instance.class.as_str()),
@@ -80,13 +113,15 @@ pub(crate) fn apply_selected_defaults(
             instance
                 .properties
                 .iter()
-                .any(|(name, value)| is_selected_default(name.as_str(), value)),
+                .any(|(name, value)| include(instance, name.as_str(), value)),
             "Selected target class {:?} has no portable populated defaults",
             instance.class.as_str(),
         );
     }
     for instance in instances {
-        apply_instance_defaults(database, instance, is_selected_default);
+        apply_instance_defaults(database, instance, |name, value| {
+            include(instance, name, value)
+        });
     }
     Ok(())
 }
@@ -239,7 +274,7 @@ mod tests {
             .classes
             .insert("Part", ClassDescriptor::new("Part"));
         let instance = tree.get_by_ref(tree.root().children()[0]).unwrap();
-        apply_selected_defaults(&mut database, &[instance]).unwrap();
+        apply_selected_defaults(&mut database, &[instance], &HashSet::new()).unwrap();
         let class = &database.classes["Part"];
         assert_eq!(class.default_capture, DefaultCaptureStatus::Captured);
         assert_eq!(class.default_properties.len(), 5);
@@ -271,6 +306,142 @@ mod tests {
         ] {
             assert!(!class.default_properties.contains_key(name), "{name}");
         }
+    }
+
+    #[test]
+    fn attested_material_variant_none_is_property_and_referent_specific() {
+        let nested = Attributes::from_iter([("Source".into(), Content::none().into())]);
+        let tree = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(
+                    InstanceBuilder::new("MaterialVariant")
+                        .with_property("ColorMapContent", Content::none())
+                        .with_property("NormalMapContent", Content::none())
+                        .with_property("Attributes", nested),
+                )
+                .with_child(
+                    InstanceBuilder::new("MaterialVariant")
+                        .with_property("ColorMapContent", Content::none()),
+                ),
+        );
+        let first = tree.get_by_ref(tree.root().children()[0]).unwrap();
+        let second = tree.get_by_ref(tree.root().children()[1]).unwrap();
+        let mut database = ReflectionDatabase::new();
+        let mut class = ClassDescriptor::new("MaterialVariant");
+        class.default_capture = DefaultCaptureStatus::Withheld;
+        database.classes.insert("MaterialVariant", class);
+        let empty_contents = HashSet::from([(first.referent(), "ColorMapContent".into())]);
+
+        assert!(!is_selected_default(
+            "ColorMapContent",
+            &Content::none().into()
+        ));
+        assert!(apply_selected_defaults(&mut database, &[first], &HashSet::new()).is_err());
+        // A different referent with the same class/property cannot reuse the attestation.
+        assert!(apply_selected_defaults(&mut database, &[first, second], &empty_contents).is_err());
+        assert!(database.classes["MaterialVariant"]
+            .default_properties
+            .is_empty());
+        assert_eq!(
+            database.classes["MaterialVariant"].default_capture,
+            DefaultCaptureStatus::Withheld
+        );
+        apply_selected_defaults(&mut database, &[first], &empty_contents).unwrap();
+        let class = &database.classes["MaterialVariant"];
+        assert_eq!(class.default_capture, DefaultCaptureStatus::Captured);
+        assert_eq!(class.default_properties.len(), 1);
+        assert_eq!(
+            class.default_properties["ColorMapContent"],
+            Content::none().into()
+        );
+        assert!(!class.default_properties.contains_key("NormalMapContent"));
+        assert!(!class.default_properties.contains_key("Attributes"));
+    }
+
+    #[test]
+    fn invalid_empty_content_attestations_reject_before_any_mutation() {
+        let tree = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(InstanceBuilder::new("Part").with_property("Archivable", true))
+                .with_child(
+                    InstanceBuilder::new("MaterialVariant")
+                        .with_property("ColorMapContent", Content::none())
+                        .with_property("NullContent", Content::from_referent(Ref::none()))
+                        .with_property("ObjectContent", Content::from_referent(Ref::new()))
+                        .with_property("Archivable", true)
+                        .with_property(
+                            "Attributes",
+                            Attributes::from_iter([("Source".into(), Content::none().into())]),
+                        ),
+                )
+                .with_child(
+                    InstanceBuilder::new("Part").with_property("ColorMapContent", Content::none()),
+                )
+                .with_child(
+                    InstanceBuilder::new("MaterialVariant")
+                        .with_property("ColorMapContent", Content::none()),
+                ),
+        );
+        let instances: Vec<_> = tree
+            .root()
+            .children()
+            .iter()
+            .map(|referent| tree.get_by_ref(*referent).unwrap())
+            .collect();
+        let selected = &instances[..3];
+        let material = instances[1];
+        let duplicate = [instances[0], material, material];
+        for (referent, name, targets) in [
+            (Ref::new(), "ColorMapContent", selected),
+            (instances[3].referent(), "ColorMapContent", selected),
+            (instances[2].referent(), "ColorMapContent", selected),
+            (material.referent(), "MissingProperty", selected),
+            (material.referent(), "NullContent", selected),
+            (material.referent(), "ObjectContent", selected),
+            (material.referent(), "Archivable", selected),
+            (material.referent(), "Attributes", selected),
+            (material.referent(), "ColorMapContent", duplicate.as_slice()),
+        ] {
+            let mut database = ReflectionDatabase::new();
+            for name in ["Part", "MaterialVariant"] {
+                let mut class = ClassDescriptor::new(name);
+                class.default_capture = DefaultCaptureStatus::Withheld;
+                database.classes.insert(name, class);
+            }
+            let empty_contents = HashSet::from([
+                (material.referent(), "ColorMapContent".into()),
+                (referent, name.into()),
+            ]);
+            let error =
+                apply_selected_defaults(&mut database, targets, &empty_contents).expect_err(name);
+            assert!(
+                error.to_string().contains("Empty Content attestation"),
+                "{error:#}"
+            );
+            for class in database.classes.values() {
+                assert_eq!(
+                    class.default_capture,
+                    DefaultCaptureStatus::Withheld,
+                    "{name}"
+                );
+                assert!(class.default_properties.is_empty(), "{name}");
+            }
+        }
+
+        let mut database = ReflectionDatabase::new();
+        let mut class = ClassDescriptor::new("Part");
+        class.default_capture = DefaultCaptureStatus::Withheld;
+        database.classes.insert("Part", class);
+        let empty_contents = HashSet::from([(material.referent(), "ColorMapContent".into())]);
+        let error = apply_selected_defaults(&mut database, selected, &empty_contents).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing from the reflection database"));
+        assert_eq!(
+            database.classes["Part"].default_capture,
+            DefaultCaptureStatus::Withheld
+        );
+        assert!(database.classes["Part"].default_properties.is_empty());
     }
 
     #[test]
