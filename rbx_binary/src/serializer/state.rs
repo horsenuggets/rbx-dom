@@ -240,6 +240,10 @@ struct TypeInfos<'dom, 'db> {
     /// and improve our chances of being deterministic.
     values: BTreeMap<(Ustr, Vec<Ustr>), TypeInfo<'dom, 'db>>,
 
+    /// Presence depends on names and immutable reflection evidence, not row values.
+    /// Cache it across groups so repeated instances do not re-walk inheritance.
+    presence_by_class: UstrMap<UstrMap<Vec<Ustr>>>,
+
     /// The next type ID that should be assigned if a type is discovered and
     /// added to the serializer.
     next_type_id: u32,
@@ -250,6 +254,7 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
         Self {
             database,
             values: BTreeMap::new(),
+            presence_by_class: UstrMap::new(),
             next_type_id: 0,
         }
     }
@@ -257,29 +262,40 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
     /// Finds or creates the type info for this instance's serialized presence group.
     fn get_or_create(&mut self, instance: &Instance) -> &mut TypeInfo<'dom, 'db> {
         let class = instance.class;
-        let class_descriptor = self.database.classes.get(class.as_str());
+        let database = self.database;
+        let class_descriptor = database.classes.get(class.as_str());
+        let cached_presence = self.presence_by_class.entry(class).or_default();
         let mut presence = Vec::new();
-        let mut record_presence = |property: SerializedProperty| {
-            // Name always comes from Instance.name, not the property map.
-            if property.canonical_name != "Name"
-                && !matches!(
-                    class_descriptor.map(|class| class.concrete_default(&property.canonical_name)),
-                    Some(DefaultPropertyEvidence::Captured(_) | DefaultPropertyEvidence::Policy(_))
-                )
-            {
-                presence.push(property.canonical_name);
-            }
-        };
         for (&name, value) in &instance.properties {
-            match SerializationResolution::new(class_descriptor, self.database, name, value) {
-                Some(SerializationResolution::Property(property)) => record_presence(property),
-                Some(SerializationResolution::Migration { targets, .. }) => {
-                    for target in targets {
-                        record_presence(target);
+            let names = cached_presence.entry(name).or_insert_with(|| {
+                let mut names = Vec::new();
+                let mut record_presence = |property: SerializedProperty| {
+                    // Name always comes from Instance.name, not the property map.
+                    if property.canonical_name != "Name"
+                        && !matches!(
+                            class_descriptor
+                                .map(|class| class.concrete_default(&property.canonical_name)),
+                            Some(
+                                DefaultPropertyEvidence::Captured(_)
+                                    | DefaultPropertyEvidence::Policy(_)
+                            )
+                        )
+                    {
+                        names.push(property.canonical_name);
                     }
+                };
+                match SerializationResolution::new(class_descriptor, database, name, value) {
+                    Some(SerializationResolution::Property(property)) => record_presence(property),
+                    Some(SerializationResolution::Migration { targets, .. }) => {
+                        for target in targets {
+                            record_presence(target);
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
-            }
+                names
+            });
+            presence.extend(names.iter().copied());
         }
         presence.sort_unstable();
         presence.dedup();

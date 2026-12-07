@@ -376,6 +376,58 @@ fn presence_groups_preserve_links_shared_strings_order_and_determinism() {
 }
 
 #[test]
+fn presence_groups_preserve_service_markers() {
+    let mut database = rbx_reflection_database::get().unwrap().clone();
+    database
+        .classes
+        .get_mut("Lighting")
+        .unwrap()
+        .default_capture = DefaultCaptureStatus::Withheld;
+    let tree = WeakDom::new(
+        InstanceBuilder::new("Folder").with_children([
+            InstanceBuilder::new("Lighting")
+                .with_name("Authored")
+                .with_property("Ambient", Color3::new(0.25, 0.5, 0.75)),
+            InstanceBuilder::new("Lighting").with_name("Missing"),
+        ]),
+    );
+    let mut buffer = Vec::new();
+    Serializer::new()
+        .reflection_database(&database)
+        .serialize(&mut buffer, &tree, tree.root().children())
+        .unwrap();
+    let model = DecodedModel::from_reader(buffer.as_slice());
+    assert_eq!(model.num_types, 2);
+    for chunk in &model.chunks {
+        if let DecodedChunk::Inst {
+            type_name,
+            object_format,
+            referents,
+            remaining,
+            ..
+        } = chunk
+        {
+            assert_eq!(type_name, "Lighting");
+            assert_eq!(*object_format, 1);
+            assert_eq!(remaining, &vec![1; referents.len()]);
+        }
+    }
+    let decoded = Deserializer::new()
+        .reflection_database(&database)
+        .deserialize(buffer.as_slice())
+        .unwrap();
+    assert_eq!(decoded.root().children().len(), 2);
+    for referent in decoded.root().children() {
+        let instance = decoded.get_by_ref(*referent).unwrap();
+        assert_eq!(instance.class, "Lighting");
+        assert_eq!(
+            instance.properties.contains_key(&"Ambient".into()),
+            instance.name == "Authored"
+        );
+    }
+}
+
+#[test]
 fn presence_groups_normalize_aliases_and_exclude_nonserialized_properties_and_name() {
     let mut database = rbx_reflection_database::get().unwrap().clone();
     database.classes.get_mut("Part").unwrap().default_capture = DefaultCaptureStatus::Withheld;
