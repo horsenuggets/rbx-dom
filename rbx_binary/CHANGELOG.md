@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Preserved omitted properties whose concrete class defaults are unavailable by grouping
+  instances by canonical serialized property presence instead of inventing defaults or
+  rejecting mixed rows.
+
 # 3.0.0 (2026-07-01)
 * Upgraded to `rbx_reflection` v3.0.0
 * Changed serializer to not panic when Instance.properties contains Name entry. ([#596])
