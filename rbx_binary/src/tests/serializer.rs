@@ -2,14 +2,16 @@ use rbx_dom_weak::{
     types::{
         AssetContentMap, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
         ColorSequenceKeypoint, Content, Enum, Font, NetAssetRef, NumberSequence,
-        NumberSequenceKeypoint, Ref, Region3, SharedString, UDim, Variant, VariantType, Vector3,
+        NumberSequenceKeypoint, Ref, Region3, SharedString, Tags, UDim, Variant, VariantType,
+        Vector3,
     },
     InstanceBuilder, WeakDom,
 };
 
 use rbx_reflection::{
-    ClassDescriptor, DataType, DefaultCaptureStatus, DefaultUnavailableReason, PropertyDescriptor,
-    PropertyKind, PropertySerialization, ReflectionDatabase,
+    ClassDescriptor, DataType, DefaultCaptureStatus, DefaultPropertyEvidence,
+    DefaultUnavailableReason, PropertyDescriptor, PropertyKind, PropertySerialization,
+    ReflectionDatabase,
 };
 
 use crate::{
@@ -190,7 +192,363 @@ fn partially_present() {
 }
 
 #[test]
-fn unknown_sequences_require_authored_values() {
+fn unavailable_defaults_preserve_present_empty_and_absent_properties() {
+    let database = rbx_reflection_database::get().unwrap();
+    for (class, property, value, empty) in [
+        (
+            "Folder",
+            "Tags",
+            Variant::Tags(Tags::from(vec!["Authored".to_owned()])),
+            Variant::Tags(Tags::new()),
+        ),
+        (
+            "MaterialVariant",
+            "TexturePackContent",
+            Variant::Content(Content::from_uri("rbxasset://authored-texture-pack")),
+            Variant::Content(Content::none()),
+        ),
+    ] {
+        assert!(matches!(
+            database.classes[class].concrete_default(property),
+            DefaultPropertyEvidence::Unknown(_)
+        ));
+        for missing_first in [true, false] {
+            let mut children = vec![
+                InstanceBuilder::new(class).with_name("Missing"),
+                InstanceBuilder::new(class)
+                    .with_name("Authored")
+                    .with_property(property, value.clone()),
+                InstanceBuilder::new(class)
+                    .with_name("Empty")
+                    .with_property(property, empty.clone()),
+            ];
+            if !missing_first {
+                children.reverse();
+            }
+            let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children(children));
+            let mut buffer = Vec::new();
+            to_writer(&mut buffer, &tree, tree.root().children()).unwrap();
+            let model = DecodedModel::from_reader(buffer.as_slice());
+            assert_eq!(model.num_types, 2);
+            assert_eq!(model.num_instances, 3);
+            let groups: Vec<_> = model
+                .chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    DecodedChunk::Inst {
+                        type_name,
+                        referents,
+                        ..
+                    } => {
+                        assert_eq!(type_name, class);
+                        Some(referents.len())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(groups.len(), 2);
+            assert!(groups.contains(&1) && groups.contains(&2));
+
+            let decoded = Deserializer::new().deserialize(buffer.as_slice()).unwrap();
+            for (&before, &after) in tree.root().children().iter().zip(decoded.root().children()) {
+                let original = tree.get_by_ref(before).unwrap();
+                let instance = decoded.get_by_ref(after).unwrap();
+                assert_eq!(instance.name, original.name);
+                assert_eq!(instance.class, original.class);
+                assert_eq!(
+                    instance.properties.get(&property.into()),
+                    original.properties.get(&property.into())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn presence_groups_preserve_links_shared_strings_order_and_determinism() {
+    let mut previous = None;
+    for reverse_properties in [false, true, false] {
+        let tagged = || InstanceBuilder::new("Folder").with_property("Tags", Tags::new());
+        let mut tree = WeakDom::new(InstanceBuilder::new("Folder").with_children([
+            tagged().with_name("Parent").with_children([
+                InstanceBuilder::new("Folder").with_name("First"),
+                tagged().with_name("Second"),
+            ]),
+            InstanceBuilder::new("Folder").with_name("Sibling"),
+        ]));
+        let parent = tree.root().children()[0];
+        let sibling = tree.root().children()[1];
+        let first = tree.get_by_ref(parent).unwrap().children()[0];
+        let second = tree.get_by_ref(parent).unwrap().children()[1];
+        let referents = [parent, first, second, sibling];
+        for (index, &referent) in referents.iter().enumerate() {
+            let target = referents[(index + 1) % referents.len()];
+            let mut properties = vec![
+                ("Link", Variant::Ref(target)),
+                (
+                    "ObjectLink",
+                    Variant::Content(Content::from_referent(target)),
+                ),
+                (
+                    "Shared",
+                    Variant::SharedString(SharedString::new(vec![index as u8 % 2])),
+                ),
+            ];
+            if reverse_properties {
+                properties.reverse();
+            }
+            for (name, value) in properties {
+                tree.get_by_ref_mut(referent)
+                    .unwrap()
+                    .properties
+                    .insert(name.into(), value);
+            }
+        }
+        let mut buffer = Vec::new();
+        to_writer(&mut buffer, &tree, tree.root().children()).unwrap();
+        if let Some(previous) = &previous {
+            assert_eq!(&buffer, previous);
+        }
+        previous = Some(buffer.clone());
+        let model = DecodedModel::from_reader(buffer.as_slice());
+        assert_eq!(model.num_types, 2);
+        assert_eq!(model.num_instances, 4);
+        let mut groups = Vec::new();
+        for chunk in &model.chunks {
+            match chunk {
+                DecodedChunk::Inst {
+                    type_name,
+                    referents,
+                    ..
+                } => {
+                    assert_eq!(type_name, "Folder");
+                    groups.push(referents.clone());
+                }
+                DecodedChunk::Prnt {
+                    links, remaining, ..
+                } => {
+                    assert_eq!(links, &[(0, 2), (1, 2), (2, -1), (3, -1)]);
+                    assert!(remaining.is_empty());
+                }
+                DecodedChunk::Sstr {
+                    entries, remaining, ..
+                } => {
+                    assert_eq!(entries.len(), 2);
+                    assert!(entries[0].hash() < entries[1].hash());
+                    assert!(remaining.is_empty());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(groups.len(), 2);
+        assert!(groups.contains(&vec![0, 3]));
+        assert!(groups.contains(&vec![1, 2]));
+        let decoded = Deserializer::new()
+            .reject_unresolved_references(true)
+            .deserialize(buffer.as_slice())
+            .unwrap();
+        let parent = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        let sibling = decoded.get_by_ref(decoded.root().children()[1]).unwrap();
+        assert_eq!(parent.name, "Parent");
+        assert_eq!(sibling.name, "Sibling");
+        let first = decoded.get_by_ref(parent.children()[0]).unwrap();
+        let second = decoded.get_by_ref(parent.children()[1]).unwrap();
+        assert_eq!(first.name, "First");
+        assert_eq!(second.name, "Second");
+        let instances = [parent, first, second, sibling];
+        for (index, instance) in instances.iter().enumerate() {
+            let target = instances[(index + 1) % instances.len()].referent();
+            assert_eq!(instance.properties[&"Link".into()], Variant::Ref(target));
+            assert_eq!(
+                instance.properties[&"ObjectLink".into()],
+                Variant::Content(Content::from_referent(target))
+            );
+            assert_eq!(
+                instance.properties[&"Shared".into()],
+                Variant::SharedString(SharedString::new(vec![index as u8 % 2]))
+            );
+            assert_eq!(
+                instance.properties.contains_key(&"Tags".into()),
+                index % 2 == 0
+            );
+        }
+    }
+}
+
+#[test]
+fn presence_groups_preserve_service_markers() {
+    let mut database = rbx_reflection_database::get().unwrap().clone();
+    database
+        .classes
+        .get_mut("Lighting")
+        .unwrap()
+        .default_capture = DefaultCaptureStatus::Withheld;
+    let tree = WeakDom::new(
+        InstanceBuilder::new("Folder").with_children([
+            InstanceBuilder::new("Lighting")
+                .with_name("Authored")
+                .with_property("Ambient", Color3::new(0.25, 0.5, 0.75)),
+            InstanceBuilder::new("Lighting").with_name("Missing"),
+        ]),
+    );
+    let mut buffer = Vec::new();
+    Serializer::new()
+        .reflection_database(&database)
+        .serialize(&mut buffer, &tree, tree.root().children())
+        .unwrap();
+    let model = DecodedModel::from_reader(buffer.as_slice());
+    assert_eq!(model.num_types, 2);
+    for chunk in &model.chunks {
+        if let DecodedChunk::Inst {
+            type_name,
+            object_format,
+            referents,
+            remaining,
+            ..
+        } = chunk
+        {
+            assert_eq!(type_name, "Lighting");
+            assert_eq!(*object_format, 1);
+            assert_eq!(remaining, &vec![1; referents.len()]);
+        }
+    }
+    let decoded = Deserializer::new()
+        .reflection_database(&database)
+        .deserialize(buffer.as_slice())
+        .unwrap();
+    assert_eq!(decoded.root().children().len(), 2);
+    for referent in decoded.root().children() {
+        let instance = decoded.get_by_ref(*referent).unwrap();
+        assert_eq!(instance.class, "Lighting");
+        assert_eq!(
+            instance.properties.contains_key(&"Ambient".into()),
+            instance.name == "Authored"
+        );
+    }
+}
+
+#[test]
+fn presence_groups_normalize_aliases_and_exclude_nonserialized_properties_and_name() {
+    let mut database = rbx_reflection_database::get().unwrap().clone();
+    database.classes.get_mut("Part").unwrap().default_capture = DefaultCaptureStatus::Withheld;
+    let size = Vector3::new(1.0, 2.0, 3.0);
+    let tree = WeakDom::new(
+        InstanceBuilder::new("Folder").with_children([
+            InstanceBuilder::new("Part")
+                .with_name("Canonical")
+                .with_property("Size", size)
+                .with_property("ExtentsCFrame", CFrame::identity()),
+            InstanceBuilder::new("Part")
+                .with_name("Alias")
+                .with_property("size", size),
+            InstanceBuilder::new("Part")
+                .with_name("Both")
+                .with_property("Size", size)
+                .with_property("size", size),
+            InstanceBuilder::new("Part")
+                .with_name("Missing")
+                .with_property("Name", "Ignored"),
+        ]),
+    );
+    let mut buffer = Vec::new();
+    Serializer::new()
+        .reflection_database(&database)
+        .serialize(&mut buffer, &tree, tree.root().children())
+        .unwrap();
+    let model = DecodedModel::from_reader(buffer.as_slice());
+    assert_eq!(model.num_types, 2);
+    let size_columns = model
+        .chunks
+        .iter()
+        .filter(
+            |chunk| matches!(chunk, DecodedChunk::Prop { prop_name, .. } if prop_name == "size"),
+        )
+        .count();
+    assert_eq!(size_columns, 1);
+    let decoded = Deserializer::new()
+        .reflection_database(&database)
+        .deserialize(buffer.as_slice())
+        .unwrap();
+    for (&before, &after) in tree.root().children().iter().zip(decoded.root().children()) {
+        let original = tree.get_by_ref(before).unwrap();
+        let instance = decoded.get_by_ref(after).unwrap();
+        assert_eq!(instance.name, original.name);
+        let expected = (instance.name != "Missing").then_some(Variant::Vector3(size));
+        assert_eq!(instance.properties.get(&"Size".into()), expected.as_ref());
+        assert!(!instance.properties.contains_key(&"ExtentsCFrame".into()));
+    }
+}
+
+#[test]
+fn presence_groups_expand_all_migration_targets() {
+    let mut database = rbx_reflection_database::get().unwrap().clone();
+    database
+        .classes
+        .get_mut("UICorner")
+        .unwrap()
+        .default_capture = DefaultCaptureStatus::Withheld;
+    let targets = [
+        "BottomLeftRadius",
+        "BottomRightRadius",
+        "TopLeftRadius",
+        "TopRightRadius",
+    ];
+    let migrated = UDim::new(0.5, 12);
+    let explicit = UDim::new(0.75, 24);
+    let mut authored = InstanceBuilder::new("UICorner").with_name("Targets");
+    for name in targets {
+        authored = authored.with_property(
+            name,
+            if name == "BottomLeftRadius" {
+                explicit
+            } else {
+                migrated
+            },
+        );
+    }
+    let tree = WeakDom::new(
+        InstanceBuilder::new("Folder").with_children([
+            InstanceBuilder::new("UICorner")
+                .with_name("Migrated")
+                .with_property("CornerRadius", migrated)
+                .with_property("BottomLeftRadius", explicit),
+            authored,
+            InstanceBuilder::new("UICorner").with_name("Missing"),
+            InstanceBuilder::new("UICorner")
+                .with_name("Partial")
+                .with_property("TopRightRadius", explicit),
+        ]),
+    );
+    let mut buffer = Vec::new();
+    Serializer::new()
+        .reflection_database(&database)
+        .serialize(&mut buffer, &tree, tree.root().children())
+        .unwrap();
+    assert_eq!(DecodedModel::from_reader(buffer.as_slice()).num_types, 3);
+    let decoded = Deserializer::new()
+        .reflection_database(&database)
+        .deserialize(buffer.as_slice())
+        .unwrap();
+    for referent in decoded.root().children() {
+        let instance = decoded.get_by_ref(*referent).unwrap();
+        for name in targets {
+            let expected = match instance.name.as_str() {
+                "Missing" => None,
+                "Partial" => (name == "TopRightRadius").then_some(Variant::UDim(explicit)),
+                _ => Some(Variant::UDim(if name == "BottomLeftRadius" {
+                    explicit
+                } else {
+                    migrated
+                })),
+            };
+            assert_eq!(instance.properties.get(&name.into()), expected.as_ref());
+        }
+        assert!(!instance.properties.contains_key(&"CornerRadius".into()));
+    }
+}
+
+#[test]
+fn unknown_sequences_preserve_authored_values_and_omissions() {
     let number = NumberSequence {
         keypoints: vec![
             NumberSequenceKeypoint::new(-0.0, -0.0, -0.0),
@@ -242,7 +600,9 @@ fn unknown_sequences_require_authored_values() {
             } else {
                 Variant::ColorSequence(color.clone())
             };
-            let authored = InstanceBuilder::new("Folder").with_property(property, value);
+            let authored = InstanceBuilder::new("Folder")
+                .with_name("Authored")
+                .with_property(property, value.clone());
             let missing = InstanceBuilder::new("Folder").with_name("Missing");
             let children = if authored_first {
                 [authored, missing]
@@ -251,22 +611,19 @@ fn unknown_sequences_require_authored_values() {
             };
             let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children(children));
             let mut buffer = Vec::new();
-            let error = to_writer(&mut buffer, &tree, tree.root().children())
-                .expect_err("unknown defaults must not be guessed");
-            let message = error.to_string();
-            assert!(
-                message.contains(&format!("Folder.{property}")),
-                "{}",
-                message
-            );
-            assert!(message.contains("Missing"), "{}", message);
-            assert!(buffer.is_empty(), "default failure must precede output");
+            to_writer(&mut buffer, &tree, tree.root().children()).unwrap();
+            let decoded = Deserializer::new().deserialize(buffer.as_slice()).unwrap();
+            for referent in decoded.root().children() {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                let expected = (instance.name == "Authored").then_some(&value);
+                assert_eq!(instance.properties.get(&property.into()), expected);
+            }
         }
     }
 }
 
 #[test]
-fn concrete_capture_is_required_only_for_missing_rows() {
+fn unavailable_concrete_defaults_do_not_inherit_or_guess_values() {
     let mut base = ClassDescriptor::new("DefaultBase");
     base.default_capture = DefaultCaptureStatus::Captured;
     base.properties.insert(
@@ -317,6 +674,14 @@ fn concrete_capture_is_required_only_for_missing_rows() {
         class: &str,
         reason: DefaultUnavailableReason,
     ) {
+        if let Some(class) = database.classes.get(class) {
+            assert!(matches!(
+                class.concrete_default("Value"),
+                DefaultPropertyEvidence::Unknown(actual) if actual == reason
+            ));
+        } else {
+            assert_eq!(reason, DefaultUnavailableReason::UnknownClass);
+        }
         let authored = || InstanceBuilder::new(class).with_property("Value", -0.0f32);
         let tree =
             WeakDom::new(InstanceBuilder::new("Folder").with_children([authored(), authored()]));
@@ -345,15 +710,25 @@ fn concrete_capture_is_required_only_for_missing_rows() {
             };
             let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children(children));
             let mut buffer = Vec::new();
-            let error = Serializer::new()
+            Serializer::new()
                 .reflection_database(database)
                 .serialize(&mut buffer, &tree, tree.root().children())
-                .unwrap_err();
-            let message = error.to_string();
-            assert!(message.contains(&format!("{class}.Value")), "{}", message);
-            assert!(message.contains("Missing"), "{}", message);
-            assert!(message.contains(&reason.to_string()), "{}", message);
-            assert!(buffer.is_empty(), "default failure must precede output");
+                .unwrap();
+            let decoded = Deserializer::new()
+                .reflection_database(database)
+                .deserialize(buffer.as_slice())
+                .unwrap();
+            for referent in decoded.root().children() {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                if instance.name == "Missing" {
+                    assert!(!instance.properties.contains_key(&"Value".into()));
+                } else {
+                    let Variant::Float32(value) = instance.properties[&"Value".into()] else {
+                        panic!("expected Float32");
+                    };
+                    assert_eq!(value.to_bits(), (-0.0f32).to_bits());
+                }
+            }
         }
     }
 }
@@ -524,14 +899,27 @@ fn migrated_columns_pad_each_target_without_converting_defaults() {
         .default_properties
         .remove("BottomRightRadius");
     let mut buffer = Vec::new();
-    let error = Serializer::new()
+    Serializer::new()
         .reflection_database(&database)
         .serialize(&mut buffer, &tree, tree.root().children())
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("MigratingDefaults.BottomRightRadius"));
-    assert!(buffer.is_empty());
+        .unwrap();
+    let decoded = Deserializer::new()
+        .reflection_database(&database)
+        .deserialize(buffer.as_slice())
+        .unwrap();
+    for referent in decoded.root().children() {
+        let instance = decoded.get_by_ref(*referent).unwrap();
+        for (name, _) in defaults {
+            let expected = if instance.name == "Missing" {
+                None
+            } else if name == "BottomLeftRadius" {
+                Some(Variant::UDim(explicit))
+            } else {
+                Some(Variant::UDim(migrated))
+            };
+            assert_eq!(instance.properties.get(&name.into()), expected.as_ref());
+        }
+    }
 }
 
 #[test]
@@ -665,25 +1053,35 @@ fn mixed_script_and_material_rows_use_captured_concrete_defaults() {
                 } else {
                     descriptor.default_properties.remove(property);
                 }
-                let mut rejected = Vec::new();
-                let error = Serializer::new()
+                let mut preserved = Vec::new();
+                Serializer::new()
                     .reflection_database(&unavailable)
-                    .serialize(&mut rejected, &tree, tree.root().children())
-                    .unwrap_err();
-                assert!(error.to_string().contains(&format!("{class}.{property}")));
-                assert!(rejected.is_empty());
+                    .serialize(&mut preserved, &tree, tree.root().children())
+                    .unwrap();
+                let decoded = Deserializer::new()
+                    .reflection_database(&unavailable)
+                    .deserialize(preserved.as_slice())
+                    .unwrap();
+                for referent in decoded.root().children() {
+                    let row = decoded.get_by_ref(*referent).unwrap();
+                    let expected = (row.name == "Authored").then_some(&authored);
+                    assert_eq!(row.properties.get(&property.into()), expected);
+                }
             }
         }
     }
 }
 
 #[test]
-fn unknown_asset_content_maps_require_authored_values() {
+fn unknown_asset_content_maps_preserve_authored_values_and_omissions() {
     let mut value = AssetContentMap::new();
     value.insert("Entry".into(), vec![0, 255, 17].into());
     value.set_bundle_asset_id(Some(123));
-    let authored =
-        || InstanceBuilder::new("Folder").with_property("UnknownAssetContentMap", value.clone());
+    let authored = || {
+        InstanceBuilder::new("Folder")
+            .with_name("Authored")
+            .with_property("UnknownAssetContentMap", value.clone())
+    };
     let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children([authored(), authored()]));
     let mut buffer = Vec::new();
     to_writer(&mut buffer, &tree, tree.root().children()).expect("failed to encode model");
@@ -707,16 +1105,17 @@ fn unknown_asset_content_maps_require_authored_values() {
         };
         let tree = WeakDom::new(InstanceBuilder::new("Folder").with_children(children));
         let mut buffer = Vec::new();
-        let error = to_writer(&mut buffer, &tree, tree.root().children())
-            .expect_err("unknown defaults must not be guessed");
-        let message = error.to_string();
-        assert!(
-            message.contains("Folder.UnknownAssetContentMap"),
-            "{}",
-            message
-        );
-        assert!(message.contains("Missing"), "{}", message);
-        assert!(buffer.is_empty(), "default failure must precede output");
+        to_writer(&mut buffer, &tree, tree.root().children()).unwrap();
+        let decoded = Deserializer::new().deserialize(buffer.as_slice()).unwrap();
+        for referent in decoded.root().children() {
+            let instance = decoded.get_by_ref(*referent).unwrap();
+            let expected =
+                (instance.name == "Authored").then_some(Variant::AssetContentMap(value.clone()));
+            assert_eq!(
+                instance.properties.get(&"UnknownAssetContentMap".into()),
+                expected.as_ref()
+            );
+        }
     }
 }
 

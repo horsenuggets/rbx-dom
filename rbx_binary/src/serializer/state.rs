@@ -76,8 +76,8 @@ enum PropInfoResolution<'db> {
     DoesNotSerialize,
 }
 
-/// An instance class that our serializer knows about. We should have one struct
-/// per unique ClassName.
+/// A group of instances with the same class and the same presence of properties
+/// whose concrete defaults are unavailable.
 #[derive(Debug)]
 struct TypeInfo<'dom, 'db> {
     /// The ID that this serializer will use to refer to this type of instance.
@@ -232,12 +232,17 @@ impl<'dom> PropInfo<'dom> {
 #[derive(Debug)]
 struct TypeInfos<'dom, 'db> {
     database: &'db ReflectionDatabase<'db>,
-    /// A map containing one entry for each unique ClassName discovered in the
-    /// DOM.
+    /// A map keyed by class and sorted, deduplicated canonical property names
+    /// whose concrete defaults are unavailable. Separate presence groups preserve
+    /// absent properties without fabricating values to complete their columns.
     ///
     /// These are stored sorted so that we naturally iterate over them in order
     /// and improve our chances of being deterministic.
-    values: BTreeMap<Ustr, TypeInfo<'dom, 'db>>,
+    values: BTreeMap<(Ustr, Vec<Ustr>), TypeInfo<'dom, 'db>>,
+
+    /// Presence depends on names and immutable reflection evidence, not row values.
+    /// Cache it across groups so repeated instances do not re-walk inheritance.
+    presence_by_class: UstrMap<UstrMap<Vec<Ustr>>>,
 
     /// The next type ID that should be assigned if a type is discovered and
     /// added to the serializer.
@@ -249,40 +254,75 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
         Self {
             database,
             values: BTreeMap::new(),
+            presence_by_class: UstrMap::new(),
             next_type_id: 0,
         }
     }
 
-    /// Finds the type info from the given ClassName if it exists, or creates
-    /// one and returns a reference to it if not.
-    fn get_or_create(&mut self, class: Ustr) -> &mut TypeInfo<'dom, 'db> {
-        if let btree_map::Entry::Vacant(entry) = self.values.entry(class) {
-            let type_id = self.next_type_id;
-            self.next_type_id += 1;
-
-            let class_descriptor = self.database.classes.get(class.as_str());
-
-            let is_service = if let Some(descriptor) = &class_descriptor {
-                descriptor.tags.contains(&ClassTag::Service)
-            } else {
-                log::info!("The class {class} is not known to rbx_binary");
-                false
-            };
-
-            entry.insert(TypeInfo {
-                type_id,
-                is_service,
-                instances: Vec::new(),
-                properties: Vec::new(),
-                class_descriptor,
-                resolved_properties_by_visited_name: UstrMap::new(),
-                prop_info_indices_by_canonical_name: UstrMap::new(),
+    /// Finds or creates the type info for this instance's serialized presence group.
+    fn get_or_create(&mut self, instance: &Instance) -> &mut TypeInfo<'dom, 'db> {
+        let class = instance.class;
+        let database = self.database;
+        let class_descriptor = database.classes.get(class.as_str());
+        let cached_presence = self.presence_by_class.entry(class).or_default();
+        let mut presence = Vec::new();
+        for (&name, value) in &instance.properties {
+            let names = cached_presence.entry(name).or_insert_with(|| {
+                let mut names = Vec::new();
+                let mut record_presence = |property: SerializedProperty| {
+                    // Name always comes from Instance.name, not the property map.
+                    if property.canonical_name != "Name"
+                        && !matches!(
+                            class_descriptor
+                                .map(|class| class.concrete_default(&property.canonical_name)),
+                            Some(
+                                DefaultPropertyEvidence::Captured(_)
+                                    | DefaultPropertyEvidence::Policy(_)
+                            )
+                        )
+                    {
+                        names.push(property.canonical_name);
+                    }
+                };
+                match SerializationResolution::new(class_descriptor, database, name, value) {
+                    Some(SerializationResolution::Property(property)) => record_presence(property),
+                    Some(SerializationResolution::Migration { targets, .. }) => {
+                        for target in targets {
+                            record_presence(target);
+                        }
+                    }
+                    None => {}
+                }
+                names
             });
+            presence.extend(names.iter().copied());
         }
+        presence.sort_unstable();
+        presence.dedup();
 
-        // This unwrap will not panic because we always insert this key into
-        // type_infos in this function.
-        self.values.get_mut(&class).unwrap()
+        let entry = match self.values.entry((class, presence)) {
+            btree_map::Entry::Occupied(entry) => return entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => entry,
+        };
+        let type_id = self.next_type_id;
+        self.next_type_id += 1;
+
+        let is_service = if let Some(descriptor) = class_descriptor {
+            descriptor.tags.contains(&ClassTag::Service)
+        } else {
+            log::info!("The class {class} is not known to rbx_binary");
+            false
+        };
+
+        entry.insert(TypeInfo {
+            type_id,
+            is_service,
+            instances: Vec::new(),
+            properties: Vec::new(),
+            class_descriptor,
+            resolved_properties_by_visited_name: UstrMap::new(),
+            prop_info_indices_by_canonical_name: UstrMap::new(),
+        })
     }
 }
 
@@ -465,6 +505,10 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
         };
 
         let resolved_property = match serialization {
+            SerializationResolution::Property(property) if property.canonical_name == "Name" => {
+                log::warn!("Name property should not exist in Instance.properties. Use Instance.name instead. Property was ignored.");
+                PropInfoResolution::DoesNotSerialize
+            }
             SerializationResolution::Property(serialized_property) => {
                 let default_value = default_value(&serialized_property);
                 let prop_info_index = get_or_create_prop_info(
@@ -570,7 +614,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         }
 
         // Complete every column before output starts or SSTR IDs are assigned.
-        for (type_name, type_info) in &mut self.type_infos.values {
+        for ((type_name, _), type_info) in &mut self.type_infos.values {
             for property in &mut type_info.properties {
                 property.extend_with_default(
                     type_info.instances.len(),
@@ -619,7 +663,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
             ..
         } = self;
 
-        let type_info = type_infos.get_or_create(instance.class);
+        let type_info = type_infos.get_or_create(instance);
         // The desired length of all PropInfo.values in this TypeInfo.
         // Some instances may have missing properties, meaning the
         // corresponding PropInfo is never visited and no value is inserted.
@@ -764,7 +808,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
     pub fn serialize_instances(&mut self) -> Result<(), InnerError> {
         log::trace!("Writing instance chunks");
 
-        for (type_name, type_info) in &self.type_infos.values {
+        for ((type_name, _), type_info) in &self.type_infos.values {
             log::trace!(
                 "Writing chunk for {} ({} instances)",
                 type_name,
@@ -820,7 +864,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         log::trace!("Writing properties");
 
         let name_ustr = rbx_dom_weak::ustr("Name");
-        for (type_name, type_info) in &mut self.type_infos.values {
+        for ((type_name, _), type_info) in &mut self.type_infos.values {
             // Sort logical properties by canonical name
             type_info
                 .properties
