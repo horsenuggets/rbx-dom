@@ -140,6 +140,40 @@ fn decal_canonical_content_overrides_aliases_in_both_input_orders() {
 }
 
 #[test]
+fn deferred_references_preserve_canonical_values_over_aliases() {
+    for canonical in ["null", "target"] {
+        for alias in ["other", "missing"] {
+            let canonical_property = format!(r#"<Ref name="Part1">{canonical}</Ref>"#);
+            let alias_property = format!(r#"<Ref name="part1">{alias}</Ref>"#);
+            for properties in [
+                format!("{canonical_property}{alias_property}"),
+                format!("{alias_property}{canonical_property}"),
+            ] {
+                let document = format!(
+                    r#"<roblox version="4"><Item class="Weld"><Properties>{properties}</Properties></Item><Item class="Part" referent="target"/><Item class="Part" referent="other"/></roblox>"#
+                );
+                let tree = crate::from_str(
+                    &document,
+                    crate::DecodeOptions::new().reject_unresolved_references(true),
+                )
+                .unwrap();
+                let instance = tree.get_by_ref(tree.root().children()[0]).unwrap();
+                let expected = if canonical == "null" {
+                    rbx_dom_weak::types::Ref::none()
+                } else {
+                    tree.root().children()[1]
+                };
+                assert_eq!(
+                    instance.properties.get(&ustr("Part1")),
+                    Some(&Variant::Ref(expected)),
+                    "{canonical} versus {alias}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn canonical_properties_override_serialized_aliases() {
     let tree = WeakDom::new(
         InstanceBuilder::new("Folder")
