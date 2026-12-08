@@ -69,6 +69,7 @@ pub(super) struct SerializerState<'dom, 'db, W> {
 #[derive(Debug, Clone)]
 enum PropInfoResolution<'db> {
     MigratesTo {
+        source_name: Ustr,
         migration: &'db PropertyMigration<'db>,
         indices: Vec<usize>,
     },
@@ -260,48 +261,56 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
     }
 
     /// Finds or creates the type info for this instance's serialized presence group.
-    fn get_or_create(&mut self, instance: &Instance) -> &mut TypeInfo<'dom, 'db> {
+    fn get_or_create(
+        &mut self,
+        instance: &Instance,
+    ) -> Result<&mut TypeInfo<'dom, 'db>, InnerError> {
         let class = instance.class;
         let database = self.database;
         let class_descriptor = database.classes.get(class.as_str());
         let cached_presence = self.presence_by_class.entry(class).or_default();
         let mut presence = Vec::new();
         for (&name, value) in &instance.properties {
-            let names = cached_presence.entry(name).or_insert_with(|| {
-                let mut names = Vec::new();
-                let mut record_presence = |property: SerializedProperty| {
-                    // Name always comes from Instance.name, not the property map.
-                    if property.canonical_name != "Name"
-                        && !matches!(
-                            class_descriptor
-                                .map(|class| class.concrete_default(&property.canonical_name)),
-                            Some(
-                                DefaultPropertyEvidence::Captured(_)
-                                    | DefaultPropertyEvidence::Policy(_)
+            let names = match cached_presence.entry(name) {
+                hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                hash_map::Entry::Vacant(entry) => {
+                    let mut names = Vec::new();
+                    let mut record_presence = |property: SerializedProperty| {
+                        // Name always comes from Instance.name, not the property map.
+                        if property.canonical_name != "Name"
+                            && !matches!(
+                                class_descriptor
+                                    .map(|class| class.concrete_default(&property.canonical_name)),
+                                Some(
+                                    DefaultPropertyEvidence::Captured(_)
+                                        | DefaultPropertyEvidence::Policy(_)
+                                )
                             )
-                        )
-                    {
-                        names.push(property.canonical_name);
-                    }
-                };
-                match SerializationResolution::new(class_descriptor, database, name, value) {
-                    Some(SerializationResolution::Property(property)) => record_presence(property),
-                    Some(SerializationResolution::Migration { targets, .. }) => {
-                        for target in targets {
-                            record_presence(target);
+                        {
+                            names.push(property.canonical_name);
                         }
+                    };
+                    match SerializationResolution::new(class_descriptor, database, name, value)? {
+                        Some(SerializationResolution::Property(property)) => {
+                            record_presence(property)
+                        }
+                        Some(SerializationResolution::Migration { targets, .. }) => {
+                            for target in targets {
+                                record_presence(target);
+                            }
+                        }
+                        None => {}
                     }
-                    None => {}
+                    entry.insert(names)
                 }
-                names
-            });
+            };
             presence.extend(names.iter().copied());
         }
         presence.sort_unstable();
         presence.dedup();
 
         let entry = match self.values.entry((class, presence)) {
-            btree_map::Entry::Occupied(entry) => return entry.into_mut(),
+            btree_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
             btree_map::Entry::Vacant(entry) => entry,
         };
         let type_id = self.next_type_id;
@@ -314,7 +323,7 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
             false
         };
 
-        entry.insert(TypeInfo {
+        Ok(entry.insert(TypeInfo {
             type_id,
             is_service,
             instances: Vec::new(),
@@ -322,7 +331,7 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
             class_descriptor,
             resolved_properties_by_visited_name: UstrMap::new(),
             prop_info_indices_by_canonical_name: UstrMap::new(),
-        })
+        }))
     }
 }
 
@@ -347,6 +356,7 @@ impl SerializedProperty {
 enum SerializationResolution<'db> {
     Property(SerializedProperty),
     Migration {
+        source_name: Ustr,
         migration: &'db PropertyMigration<'db>,
         targets: Vec<SerializedProperty>,
     },
@@ -360,12 +370,14 @@ impl<'db> SerializationResolution<'db> {
         database: &'db ReflectionDatabase<'db>,
         prop_name: Ustr,
         sample_value: &Variant,
-    ) -> Option<SerializationResolution<'db>> {
+    ) -> Result<Option<SerializationResolution<'db>>, InnerError> {
         match find_property_descriptors(database, class_descriptor, &prop_name) {
             // We found reflection information for this property.
             Some((superclass_descriptor, descriptors)) => {
                 // For any properties that do not serialize, we return None.
-                let serialized = descriptors.serialized?;
+                let Some(serialized) = descriptors.serialized else {
+                    return Ok(None);
+                };
 
                 if let PropertyKind::Canonical {
                     serialization: PropertySerialization::Migrate(prop_migration),
@@ -382,38 +394,41 @@ impl<'db> SerializationResolution<'db> {
                     // This avoids re-walking the superclasses.
                     let mut targets = Vec::new();
                     for &new_property_name in prop_migration.new_property_names() {
-                        let new_descriptors = superclass_descriptor
+                        let serialized_property = superclass_descriptor
                             .properties
                             .get(new_property_name)
                             .and_then(|prop| PropertyDescriptors::new(superclass_descriptor, prop))
-                            .expect("migration targets should have property descriptors");
-
-                        let serialized_property =
-                            SerializedProperty::from_descriptors(new_descriptors)
-                                .expect("migration target property descriptors should serialize");
+                            .and_then(SerializedProperty::from_descriptors)
+                            .ok_or_else(|| InnerError::InvalidMigrationTarget {
+                                type_name: superclass_descriptor.name.to_string(),
+                                prop_name: prop_name.to_string(),
+                                target_name: new_property_name.to_string(),
+                            })?;
 
                         targets.push(serialized_property);
                     }
 
-                    return Some(SerializationResolution::Migration {
+                    return Ok(Some(SerializationResolution::Migration {
+                        source_name: descriptors.canonical.name.into(),
                         migration: prop_migration,
                         targets,
-                    });
+                    }));
                 }
 
-                Some(SerializationResolution::Property(
-                    SerializedProperty::from_descriptors(descriptors)?,
-                ))
+                Ok(SerializedProperty::from_descriptors(descriptors)
+                    .map(SerializationResolution::Property))
             }
 
             // If we cannot find any reflection information for this property,
             // we'll try to serialize it as-is, using the given name as both the
             // canonical name and the serialized name, and as the given type
-            None => Some(SerializationResolution::Property(SerializedProperty {
-                canonical_name: prop_name,
-                serialized_name: prop_name,
-                serialized_ty: sample_value.ty(),
-            })),
+            None => Ok(Some(SerializationResolution::Property(
+                SerializedProperty {
+                    canonical_name: prop_name,
+                    serialized_name: prop_name,
+                    serialized_ty: sample_value.ty(),
+                },
+            ))),
         }
     }
 }
@@ -486,7 +501,7 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
         };
 
         let Some(serialization) =
-            SerializationResolution::new(class, database, prop_name, sample_value)
+            SerializationResolution::new(class, database, prop_name, sample_value)?
         else {
             // Remember that this visited property does not serialize
             return Ok(vacant_entry.insert(PropInfoResolution::DoesNotSerialize));
@@ -520,7 +535,11 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
                 )?;
                 PropInfoResolution::SerializesTo(prop_info_index)
             }
-            SerializationResolution::Migration { migration, targets } => {
+            SerializationResolution::Migration {
+                source_name,
+                migration,
+                targets,
+            } => {
                 let mut prop_info_indices = Vec::with_capacity(targets.len());
 
                 for serialized_property in targets {
@@ -537,6 +556,7 @@ impl<'dom, 'db: 'dom> TypeInfo<'dom, 'db> {
                 }
 
                 PropInfoResolution::MigratesTo {
+                    source_name,
                     migration,
                     indices: prop_info_indices,
                 }
@@ -663,7 +683,7 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
             ..
         } = self;
 
-        let type_info = type_infos.get_or_create(instance);
+        let type_info = type_infos.get_or_create(instance)?;
         // The desired length of all PropInfo.values in this TypeInfo.
         // Some instances may have missing properties, meaning the
         // corresponding PropInfo is never visited and no value is inserted.
@@ -688,7 +708,14 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                 PropInfoResolution::DoesNotSerialize => {
                     // Property does not serialize, skip
                 }
-                PropInfoResolution::MigratesTo { migration, indices } => {
+                PropInfoResolution::MigratesTo {
+                    source_name,
+                    migration,
+                    indices,
+                } => {
+                    if source_name != prop_name && instance.properties.contains_key(source_name) {
+                        continue;
+                    }
                     // This property migrates to one or more other properties. Populate
                     // deferred_migrations with its indices and value, and wait until
                     // later to push its instance value, because we don't know yet if the
@@ -701,6 +728,11 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
                     // and we may proceed
 
                     let prop_info = &mut type_info.properties[prop_info_index];
+                    if prop_info.canonical_name != *prop_name
+                        && instance.properties.contains_key(&prop_info.canonical_name)
+                    {
+                        continue;
+                    }
                     prop_info.push_value_for_instance(
                         desired_len,
                         prop_value,

@@ -69,6 +69,16 @@ pub(super) enum InnerError {
         reason: DefaultUnavailableReason,
     },
 
+    #[error(
+        "Migration for {type_name}.{prop_name} targets {target_name}, which has no \
+        serializable property descriptor."
+    )]
+    InvalidMigrationTarget {
+        type_name: String,
+        prop_name: String,
+        target_name: String,
+    },
+
     #[error("The instance with referent {referent:?} was not present in the dom.")]
     InvalidInstanceId { referent: Ref },
 }

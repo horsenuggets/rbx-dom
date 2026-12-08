@@ -645,6 +645,13 @@ fn deserialize_instance<R: Read>(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PropertySource {
+    AliasMigration,
+    Migration,
+    Alias,
+}
+
 fn deserialize_properties<R: Read>(
     reader: &mut XmlEventReader<R>,
     state: &mut ParseState,
@@ -662,6 +669,8 @@ fn deserialize_properties<R: Read>(
     log::trace!(
         "Deserializing properties for instance {instance_id:?}, whose ClassName is {class_name}"
     );
+    // Stored values without an entry here are explicit canonical properties.
+    let mut property_sources = HashMap::new();
 
     loop {
         let (xml_type_name, xml_property_name) = {
@@ -759,13 +768,19 @@ fn deserialize_properties<R: Read>(
                         Ok(migrated_value) => {
                             for &new_property_name in migration.new_property_names() {
                                 let new_property_name = Ustr::from(new_property_name);
-                                props.entry(new_property_name).or_insert_with(|| {
-                                    log::trace!(
-                                        "Attempting to migrate property {old_property_name} to {new_property_name}"
-                                    );
-
-                                    migrated_value.clone()
-                                });
+                                let source = if xml_property_name != old_property_name {
+                                    PropertySource::AliasMigration
+                                } else {
+                                    PropertySource::Migration
+                                };
+                                if !props.contains_key(&new_property_name)
+                                    || property_sources
+                                        .get(&new_property_name)
+                                        .is_some_and(|previous| source > *previous)
+                                {
+                                    props.insert(new_property_name, migrated_value.clone());
+                                    property_sources.insert(new_property_name, source);
+                                }
                             }
                         }
                         Err(error) => {
@@ -774,7 +789,18 @@ fn deserialize_properties<R: Read>(
                     }
                 }
                 _ => {
-                    props.insert(descriptor.name.into(), value);
+                    let canonical_name = Ustr::from(descriptor.name);
+                    if xml_property_name != descriptor.name {
+                        if props.contains_key(&canonical_name)
+                            && !property_sources.contains_key(&canonical_name)
+                        {
+                            continue;
+                        }
+                        property_sources.insert(canonical_name, PropertySource::Alias);
+                    } else {
+                        property_sources.remove(&canonical_name);
+                    }
+                    props.insert(canonical_name, value);
                 }
             };
         } else {

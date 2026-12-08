@@ -9,7 +9,7 @@ use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
 
 use crate::{
     conversion::ConvertVariant,
-    core::find_serialized_property_descriptor,
+    core::{find_canonical_property_descriptor, find_serialized_property_descriptor},
     error::{EncodeError as NewEncodeError, EncodeErrorKind},
     types::write_value_xml,
 };
@@ -205,6 +205,17 @@ fn serialize_instance<'dom, W: Write>(
             let data_type = serialized_descriptor.data_type.ty();
 
             let serialized_name = serialized_descriptor.name;
+            if find_canonical_property_descriptor(
+                &instance.class,
+                property_name,
+                state.options.database,
+            )
+            .is_some_and(|canonical| {
+                canonical.name != property_name
+                    && instance.properties.contains_key(&canonical.name.into())
+            }) {
+                continue;
+            }
 
             let converted_value = match value.try_convert_ref(instance.class, data_type) {
                 Ok(value) => value,
@@ -230,6 +241,17 @@ fn serialize_instance<'dom, W: Write>(
                 // since old values will still load in Studio.
                 if let Ok(new_value) = migration.perform(&converted_value) {
                     for &new_property_name in migration.new_property_names() {
+                        if instance.properties.keys().any(|name| {
+                            name.as_str() == new_property_name
+                                || find_canonical_property_descriptor(
+                                    &instance.class,
+                                    name,
+                                    state.options.database,
+                                )
+                                .is_some_and(|canonical| canonical.name == new_property_name)
+                        }) {
+                            continue;
+                        }
                         write_value_xml(writer, state, new_property_name, &new_value)?;
                     }
 

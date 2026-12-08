@@ -2,11 +2,165 @@
 
 use rbx_dom_weak::types::{
     Attributes, BinaryString, BrickColor, Color3, Color3uint8, ColorSequence,
-    ColorSequenceKeypoint, Enum, EnumItem, Font, MaterialColors, NumberRange, NumberSequence,
-    NumberSequenceKeypoint, Rect, Tags, TerrainMaterials, UDim, UDim2, UniqueId, Variant,
-    VariantType, Vector2, Vector3,
+    ColorSequenceKeypoint, Content, Enum, EnumItem, Font, MaterialColors, NumberRange,
+    NumberSequence, NumberSequenceKeypoint, Rect, Tags, TerrainMaterials, UDim, UDim2, UniqueId,
+    Variant, VariantType, Vector2, Vector3,
 };
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
+
+#[test]
+fn decal_color_map_aliases_preserve_native_texture_content() {
+    for class in ["Decal", "Texture"] {
+        for (source_name, source_value) in [
+            ("ColorMap", Variant::ContentId("rbxassetid://123".into())),
+            (
+                "ColorMapContent",
+                Variant::Content(Content::from_uri("rbxassetid://123")),
+            ),
+            ("Texture", Variant::ContentId("rbxassetid://123".into())),
+        ] {
+            let tree = WeakDom::new(
+                InstanceBuilder::new("Folder").with_children([
+                    InstanceBuilder::new(class).with_property(source_name, source_value.clone()),
+                    InstanceBuilder::new(class)
+                        .with_property(source_name, source_value)
+                        .with_property("TextureContent", Content::from_uri("rbxassetid://456")),
+                ]),
+            );
+            let mut buffer = Vec::new();
+            crate::to_writer_default(&mut buffer, &tree, tree.root().children()).unwrap();
+            let xml = std::str::from_utf8(&buffer).unwrap();
+            assert_eq!(xml.matches("name=\"TextureContent\"").count(), 2);
+            let decoded = crate::from_reader(
+                buffer.as_slice(),
+                crate::DecodeOptions::new()
+                    .property_behavior(crate::DecodePropertyBehavior::NoReflection),
+            )
+            .unwrap();
+            for (referent, uri) in decoded
+                .root()
+                .children()
+                .iter()
+                .zip(["rbxassetid://123", "rbxassetid://456"])
+            {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                assert_eq!(instance.class.as_str(), class);
+                assert_eq!(
+                    instance.properties.get(&ustr("TextureContent")),
+                    Some(&Variant::Content(Content::from_uri(uri))),
+                    "{class}.{source_name}"
+                );
+                for legacy_name in ["ColorMap", "ColorMapContent", "Texture"] {
+                    assert!(!instance.properties.contains_key(&ustr(legacy_name)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decal_alias_precedence_preserves_authored_content() {
+    for class in ["Decal", "Texture"] {
+        let tree = WeakDom::new(
+            InstanceBuilder::new("Folder").with_children([
+                InstanceBuilder::new(class)
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into()))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://456".into())),
+                InstanceBuilder::new(class)
+                    .with_property("Texture", Variant::ContentId("rbxassetid://456".into()))
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into())),
+                InstanceBuilder::new(class)
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://123".into())),
+                InstanceBuilder::new(class)
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into()))
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://789".into())),
+                InstanceBuilder::new(class)
+                    .with_property("TextureContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://123")),
+            ]),
+        );
+        for (encode_behavior, decode_behavior) in [
+            (
+                crate::EncodePropertyBehavior::IgnoreUnknown,
+                crate::DecodePropertyBehavior::NoReflection,
+            ),
+            (
+                crate::EncodePropertyBehavior::NoReflection,
+                crate::DecodePropertyBehavior::IgnoreUnknown,
+            ),
+        ] {
+            let mut buffer = Vec::new();
+            crate::to_writer(
+                &mut buffer,
+                &tree,
+                tree.root().children(),
+                crate::EncodeOptions::new().property_behavior(encode_behavior),
+            )
+            .unwrap();
+            if encode_behavior != crate::EncodePropertyBehavior::NoReflection {
+                let xml = std::str::from_utf8(&buffer).unwrap();
+                assert_eq!(xml.matches("name=\"TextureContent\"").count(), 5);
+            }
+            let decoded = crate::from_reader(
+                buffer.as_slice(),
+                crate::DecodeOptions::new().property_behavior(decode_behavior),
+            )
+            .unwrap();
+            for referent in decoded.root().children() {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                assert_eq!(
+                    instance.properties.get(&ustr("TextureContent")),
+                    Some(&Variant::Content(Content::from_uri("rbxassetid://456"))),
+                    "{class}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decal_canonical_content_overrides_aliases_in_both_input_orders() {
+    let canonical = r#"<Content name="TextureContent"><uri>rbxassetid://456</uri></Content>"#;
+    let alias = r#"<Content name="ColorMapContent"><uri>rbxassetid://123</uri></Content>"#;
+    for class in ["Decal", "Texture"] {
+        for properties in [format!("{canonical}{alias}"), format!("{alias}{canonical}")] {
+            let document = format!(
+                r#"<roblox version="4"><Item class="{class}"><Properties>{properties}</Properties></Item></roblox>"#
+            );
+            let tree = crate::from_str_default(&document).unwrap();
+            let instance = tree.get_by_ref(tree.root().children()[0]).unwrap();
+            assert_eq!(
+                instance.properties.get(&ustr("TextureContent")),
+                Some(&Variant::Content(Content::from_uri("rbxassetid://456"))),
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_properties_override_serialized_aliases() {
+    let tree = WeakDom::new(
+        InstanceBuilder::new("Folder")
+            .with_property("Archivable", true)
+            .with_property("archivable", false),
+    );
+    let mut buffer = Vec::new();
+    crate::to_writer_default(&mut buffer, &tree, &[tree.root_ref()]).unwrap();
+    let xml = std::str::from_utf8(&buffer).unwrap();
+    assert_eq!(xml.matches("name=\"archivable\"").count(), 1);
+    let decoded = crate::from_reader(
+        buffer.as_slice(),
+        crate::DecodeOptions::new().property_behavior(crate::DecodePropertyBehavior::NoReflection),
+    )
+    .unwrap();
+    let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+    assert_eq!(
+        instance.properties.get(&ustr("archivable")),
+        Some(&Variant::Bool(true))
+    );
+}
 
 #[test]
 fn instance_limits_bound_decoding_before_recursive_population() {
