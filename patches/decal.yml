@@ -21,7 +21,6 @@ Change:
         To: RoughnessMapContent
         Migration: ContentIdToContent
     ColorMap:
-      Serialization:
-        Type: Migrate
-        To: ColorMapContent
-        Migration: ContentIdToContent
+      AliasFor: Texture
+    ColorMapContent:
+      AliasFor: TextureContent

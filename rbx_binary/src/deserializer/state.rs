@@ -134,6 +134,13 @@ struct InstanceKey {
     referent: Ref,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PropertySource {
+    AliasMigration,
+    Migration,
+    Alias,
+}
+
 /// Contains all the information we need to gather in order to construct an
 /// instance. Incrementally built up by the deserializer as we decode different
 /// chunks.
@@ -146,6 +153,9 @@ struct Instance {
 
     /// Set exactly once by PRNT, including for roots.
     has_parent: bool,
+
+    // Stored values without an entry here are explicit canonical properties.
+    property_sources: HashMap<Ustr, PropertySource>,
 }
 
 /// Properties may be serialized under different names or types than
@@ -158,6 +168,7 @@ struct CanonicalProperty<'db> {
     name: Ustr,
     ty: VariantType,
     migration: Option<&'db PropertySerialization<'db>>,
+    is_alias: bool,
 }
 
 fn find_canonical_property<'de>(
@@ -211,6 +222,7 @@ fn find_canonical_property<'de>(
                 name: canonical_name.into(),
                 ty: canonical_type,
                 migration,
+                is_alias: prop_name != canonical_name,
             })
         }
         None => {
@@ -228,6 +240,7 @@ fn find_canonical_property<'de>(
                 name: prop_name.into(),
                 ty: canonical_type,
                 migration: None,
+                is_alias: false,
             })
         }
     }
@@ -239,14 +252,25 @@ fn add_property(instance: &mut Instance, canonical_property: &CanonicalProperty,
         match migration.perform(&value) {
             Ok(new_value) => {
                 for &new_property_name in migration.new_property_names() {
-                    if !instance.builder.has_property(new_property_name) {
+                    let target_name = Ustr::from(new_property_name);
+                    let source = if canonical_property.is_alias {
+                        PropertySource::AliasMigration
+                    } else {
+                        PropertySource::Migration
+                    };
+                    if !instance.builder.has_property(new_property_name)
+                        || instance
+                            .property_sources
+                            .get(&target_name)
+                            .is_some_and(|previous| source > *previous)
+                    {
                         log::trace!(
-                                "Attempting to migrate property {old_property_name} to {new_property_name}"
-                            );
-
+                            "Attempting to migrate property {old_property_name} to {new_property_name}"
+                        );
                         instance
                             .builder
                             .add_property(new_property_name, new_value.clone());
+                        instance.property_sources.insert(target_name, source);
                     }
                 }
             }
@@ -256,6 +280,20 @@ fn add_property(instance: &mut Instance, canonical_property: &CanonicalProperty,
             }
         };
     } else {
+        if canonical_property.is_alias {
+            if instance.builder.has_property(canonical_property.name)
+                && !instance
+                    .property_sources
+                    .contains_key(&canonical_property.name)
+            {
+                return;
+            }
+            instance
+                .property_sources
+                .insert(canonical_property.name, PropertySource::Alias);
+        } else {
+            instance.property_sources.remove(&canonical_property.name);
+        }
         instance
             .builder
             .add_property(canonical_property.name, value)
@@ -464,6 +502,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                 builder,
                 children: Vec::new(),
                 has_parent: false,
+                property_sources: HashMap::new(),
             });
         }
         let end = self.instances.len();
@@ -1912,6 +1951,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 builder: InstanceBuilder::new(empty_ustr),
                 children: Vec::new(),
                 has_parent: false,
+                property_sources: HashMap::new(),
             };
             let instance = core::mem::replace(&mut self.instances[instance_key], impostor);
             let id = self.tree.insert(parent_ref, instance.builder);

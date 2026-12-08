@@ -19,6 +19,168 @@ use crate::{
     to_writer, Deserializer, Serializer,
 };
 
+fn reverse_property_chunks(input: &[u8]) -> Vec<u8> {
+    use std::io::Cursor;
+
+    use crate::{chunk::Chunk, deserializer::FileHeader};
+
+    let mut reader = Cursor::new(input);
+    FileHeader::decode(&mut reader).unwrap();
+    let mut reordered = input[..reader.position() as usize].to_vec();
+    let mut chunks = Vec::new();
+    let mut properties = Vec::new();
+    loop {
+        let start = reader.position() as usize;
+        let chunk = Chunk::decode(&mut reader).unwrap();
+        let bytes = &input[start..reader.position() as usize];
+        if chunk.name == *b"PROP" {
+            properties.push(bytes);
+        }
+        chunks.push((chunk.name, bytes));
+        if chunk.name == *b"END\0" {
+            break;
+        }
+    }
+    for (name, bytes) in chunks {
+        reordered.extend_from_slice(if name == *b"PROP" {
+            properties.pop().unwrap()
+        } else {
+            bytes
+        });
+    }
+    reordered
+}
+
+#[test]
+fn decal_color_map_aliases_preserve_native_texture_content() {
+    let raw_database = ReflectionDatabase::new();
+    for class in ["Decal", "Texture"] {
+        for (source_name, source_value) in [
+            ("ColorMap", Variant::ContentId("rbxassetid://123".into())),
+            (
+                "ColorMapContent",
+                Variant::Content(Content::from_uri("rbxassetid://123")),
+            ),
+            ("Texture", Variant::ContentId("rbxassetid://123".into())),
+        ] {
+            let tree = WeakDom::new(
+                InstanceBuilder::new("Folder").with_children([
+                    InstanceBuilder::new(class).with_property(source_name, source_value.clone()),
+                    InstanceBuilder::new(class)
+                        .with_property(source_name, source_value)
+                        .with_property("TextureContent", Content::from_uri("rbxassetid://456")),
+                ]),
+            );
+            let mut buffer = Vec::new();
+            to_writer(&mut buffer, &tree, tree.root().children()).unwrap();
+            let decoded = Deserializer::new()
+                .reflection_database(&raw_database)
+                .deserialize(buffer.as_slice())
+                .unwrap();
+            for (referent, uri) in decoded
+                .root()
+                .children()
+                .iter()
+                .zip(["rbxassetid://123", "rbxassetid://456"])
+            {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                assert_eq!(instance.class.as_str(), class);
+                assert_eq!(
+                    instance.properties.get(&"TextureContent".into()),
+                    Some(&Variant::Content(Content::from_uri(uri))),
+                    "{class}.{source_name}"
+                );
+                for legacy_name in ["ColorMap", "ColorMapContent", "Texture"] {
+                    assert!(!instance.properties.contains_key(&legacy_name.into()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decal_alias_precedence_preserves_authored_content() {
+    let raw_database = ReflectionDatabase::new();
+    for class in ["Decal", "Texture"] {
+        let tree = WeakDom::new(
+            InstanceBuilder::new("Folder").with_children([
+                InstanceBuilder::new(class)
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into()))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://456".into())),
+                InstanceBuilder::new(class)
+                    .with_property("Texture", Variant::ContentId("rbxassetid://456".into()))
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into())),
+                InstanceBuilder::new(class)
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://123".into())),
+                InstanceBuilder::new(class)
+                    .with_property("ColorMap", Variant::ContentId("rbxassetid://123".into()))
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("Texture", Variant::ContentId("rbxassetid://789".into())),
+                InstanceBuilder::new(class)
+                    .with_property("TextureContent", Content::from_uri("rbxassetid://456"))
+                    .with_property("ColorMapContent", Content::from_uri("rbxassetid://123")),
+            ]),
+        );
+        let bundled_database = rbx_reflection_database::get().unwrap();
+        for (writer_database, reader_database, reverse_properties) in [
+            (bundled_database, &raw_database, false),
+            (&raw_database, bundled_database, false),
+            (&raw_database, bundled_database, true),
+        ] {
+            let mut buffer = Vec::new();
+            Serializer::new()
+                .reflection_database(writer_database)
+                .serialize(&mut buffer, &tree, tree.root().children())
+                .unwrap();
+            if reverse_properties {
+                buffer = reverse_property_chunks(&buffer);
+            }
+            let decoded = Deserializer::new()
+                .reflection_database(reader_database)
+                .deserialize(buffer.as_slice())
+                .unwrap();
+            for referent in decoded.root().children() {
+                let instance = decoded.get_by_ref(*referent).unwrap();
+                assert_eq!(
+                    instance.properties.get(&"TextureContent".into()),
+                    Some(&Variant::Content(Content::from_uri("rbxassetid://456"))),
+                    "{class}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_migration_targets_return_errors_before_writing() {
+    for missing_target in [false, true] {
+        let mut database = rbx_reflection_database::get().unwrap().clone();
+        let decal = database.classes.get_mut("Decal").unwrap();
+        if missing_target {
+            decal.properties.remove("TextureContent");
+        } else {
+            decal.properties.get_mut("TextureContent").unwrap().kind = PropertyKind::Canonical {
+                serialization: PropertySerialization::DoesNotSerialize,
+            };
+        }
+        let tree = WeakDom::new(
+            InstanceBuilder::new("Decal")
+                .with_property("Texture", Variant::ContentId("rbxassetid://123".into())),
+        );
+        let mut output = Vec::new();
+        let error = Serializer::new()
+            .reflection_database(&database)
+            .serialize(&mut output, &tree, &[tree.root_ref()])
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Migration for Decal.Texture targets TextureContent, which has no serializable property descriptor."
+        );
+        assert!(output.is_empty());
+    }
+}
+
 #[test]
 fn historical_input_sink_roundtrips_without_defaulting_absent_values() {
     let bundled_database = rbx_reflection_database::get().unwrap();
@@ -46,10 +208,6 @@ fn historical_input_sink_roundtrips_without_defaulting_absent_values() {
 
 #[test]
 fn historical_collision_mode_migrates_with_explicit_target_precedence() {
-    use std::io::Cursor;
-
-    use crate::{chunk::Chunk, deserializer::FileHeader};
-
     let bundled_database = rbx_reflection_database::get().unwrap();
     // An empty reflection database lets the maintained writer emit historical
     // field names without applying the new migration before the reader sees them.
@@ -76,31 +234,7 @@ fn historical_collision_mode_migrates_with_explicit_target_precedence() {
         if reverse_properties {
             // Reorder complete PROP chunks decoded by the existing chunk reader,
             // not a second codec. This exercises both actual wire orderings.
-            let mut reader = Cursor::new(legacy.as_slice());
-            FileHeader::decode(&mut reader).unwrap();
-            let mut reordered = legacy[..reader.position() as usize].to_vec();
-            let mut chunks = Vec::new();
-            let mut properties = Vec::new();
-            loop {
-                let start = reader.position() as usize;
-                let chunk = Chunk::decode(&mut reader).unwrap();
-                let bytes = &legacy[start..reader.position() as usize];
-                if chunk.name == *b"PROP" {
-                    properties.push(bytes);
-                }
-                chunks.push((chunk.name, bytes));
-                if chunk.name == *b"END\0" {
-                    break;
-                }
-            }
-            for (name, bytes) in chunks {
-                reordered.extend_from_slice(if name == *b"PROP" {
-                    properties.pop().unwrap()
-                } else {
-                    bytes
-                });
-            }
-            legacy = reordered;
+            legacy = reverse_property_chunks(&legacy);
         }
 
         let decoded = Deserializer::new()

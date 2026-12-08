@@ -184,12 +184,14 @@ struct ReferentRewrite {
     id: Ref,
     property_name: Ustr,
     referent_value: String,
+    active: bool,
 }
 
 struct HashRewrites {
     id: Ref,
     property_name: Ustr,
     hash: String,
+    active: bool,
 }
 
 impl<'dom, 'db> ParseState<'dom, 'db> {
@@ -235,6 +237,7 @@ impl<'dom, 'db> ParseState<'dom, 'db> {
             id,
             property_name,
             referent_value,
+            active: true,
         });
     }
 
@@ -247,6 +250,7 @@ impl<'dom, 'db> ParseState<'dom, 'db> {
             id,
             property_name,
             hash,
+            active: true,
         });
     }
 
@@ -259,12 +263,17 @@ impl<'dom, 'db> ParseState<'dom, 'db> {
             id,
             property_name,
             hash,
+            active: true,
         });
     }
 }
 
 fn apply_referent_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind> {
-    for rewrite in &state.referent_rewrites {
+    for rewrite in state
+        .referent_rewrites
+        .iter()
+        .filter(|rewrite| rewrite.active)
+    {
         let new_value = match state.referents_to_ids.get(&rewrite.referent_value) {
             Some(id) => *id,
             None if state.options.reject_unresolved_references => {
@@ -290,7 +299,11 @@ fn apply_referent_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind
 }
 
 fn apply_net_asset_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind> {
-    for rewrite in &state.net_asset_rewrites {
+    for rewrite in state
+        .net_asset_rewrites
+        .iter()
+        .filter(|rewrite| rewrite.active)
+    {
         let new_value = match state.known_shared_strings.get(&rewrite.hash) {
             Some(v) => Variant::NetAssetRef(NetAssetRef::from(v.clone())),
             None => continue,
@@ -346,7 +359,11 @@ fn apply_net_asset_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKin
 }
 
 fn apply_shared_string_rewrites(state: &mut ParseState) -> Result<(), DecodeErrorKind> {
-    for rewrite in &state.shared_string_rewrites {
+    for rewrite in state
+        .shared_string_rewrites
+        .iter()
+        .filter(|rewrite| rewrite.active)
+    {
         let new_value = match state.known_shared_strings.get(&rewrite.hash) {
             Some(v) => Variant::SharedString(v.clone()),
             None => continue,
@@ -645,6 +662,13 @@ fn deserialize_instance<R: Read>(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PropertySource {
+    AliasMigration,
+    Migration,
+    Alias,
+}
+
 fn deserialize_properties<R: Read>(
     reader: &mut XmlEventReader<R>,
     state: &mut ParseState,
@@ -662,6 +686,9 @@ fn deserialize_properties<R: Read>(
     log::trace!(
         "Deserializing properties for instance {instance_id:?}, whose ClassName is {class_name}"
     );
+    // Stored values without an entry here are explicit canonical properties.
+    let mut property_sources = HashMap::new();
+    let mut property_rewrites: HashMap<Ustr, [Option<usize>; 3]> = HashMap::new();
 
     loop {
         let (xml_type_name, xml_property_name) = {
@@ -711,6 +738,11 @@ fn deserialize_properties<R: Read>(
         };
 
         if let Some(descriptor) = maybe_descriptor {
+            let rewrite_starts = [
+                state.referent_rewrites.len(),
+                state.shared_string_rewrites.len(),
+                state.net_asset_rewrites.len(),
+            ];
             let Some(value) =
                 read_value_xml(reader, state, &xml_type_name, instance_id, descriptor.name)?
             else {
@@ -759,13 +791,19 @@ fn deserialize_properties<R: Read>(
                         Ok(migrated_value) => {
                             for &new_property_name in migration.new_property_names() {
                                 let new_property_name = Ustr::from(new_property_name);
-                                props.entry(new_property_name).or_insert_with(|| {
-                                    log::trace!(
-                                        "Attempting to migrate property {old_property_name} to {new_property_name}"
-                                    );
-
-                                    migrated_value.clone()
-                                });
+                                let source = if xml_property_name != old_property_name {
+                                    PropertySource::AliasMigration
+                                } else {
+                                    PropertySource::Migration
+                                };
+                                if !props.contains_key(&new_property_name)
+                                    || property_sources
+                                        .get(&new_property_name)
+                                        .is_some_and(|previous| source > *previous)
+                                {
+                                    props.insert(new_property_name, migrated_value.clone());
+                                    property_sources.insert(new_property_name, source);
+                                }
                             }
                         }
                         Err(error) => {
@@ -774,7 +812,45 @@ fn deserialize_properties<R: Read>(
                     }
                 }
                 _ => {
-                    props.insert(descriptor.name.into(), value);
+                    let canonical_name = Ustr::from(descriptor.name);
+                    if xml_property_name != descriptor.name {
+                        if props.contains_key(&canonical_name)
+                            && !property_sources.contains_key(&canonical_name)
+                        {
+                            state.referent_rewrites.truncate(rewrite_starts[0]);
+                            state.shared_string_rewrites.truncate(rewrite_starts[1]);
+                            state.net_asset_rewrites.truncate(rewrite_starts[2]);
+                            continue;
+                        }
+                        property_sources.insert(canonical_name, PropertySource::Alias);
+                    } else {
+                        property_sources.remove(&canonical_name);
+                    }
+                    if let Some([referent, shared_string, net_asset]) =
+                        property_rewrites.remove(&canonical_name)
+                    {
+                        if let Some(index) = referent {
+                            state.referent_rewrites[index].active = false;
+                        }
+                        if let Some(index) = shared_string {
+                            state.shared_string_rewrites[index].active = false;
+                        }
+                        if let Some(index) = net_asset {
+                            state.net_asset_rewrites[index].active = false;
+                        }
+                    }
+                    let rewrites = [
+                        (state.referent_rewrites.len() > rewrite_starts[0])
+                            .then_some(rewrite_starts[0]),
+                        (state.shared_string_rewrites.len() > rewrite_starts[1])
+                            .then_some(rewrite_starts[1]),
+                        (state.net_asset_rewrites.len() > rewrite_starts[2])
+                            .then_some(rewrite_starts[2]),
+                    ];
+                    if rewrites.iter().any(Option::is_some) {
+                        property_rewrites.insert(canonical_name, rewrites);
+                    }
+                    props.insert(canonical_name, value);
                 }
             };
         } else {
