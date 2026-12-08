@@ -22998,13 +22998,8 @@
             "NotReplicated"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": {
-                "Migrate": {
-                  "To": "ColorMapContent",
-                  "Migration": "ContentIdToContent"
-                }
-              }
+            "Alias": {
+              "AliasFor": "Texture"
             }
           }
         },
@@ -23018,8 +23013,8 @@
             "NotReplicated"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "DoesNotSerialize"
+            "Alias": {
+              "AliasFor": "TextureContent"
             }
           }
         },

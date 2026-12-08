@@ -159,7 +159,7 @@ fn get_local_location_no_var() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod test {
-    use rbx_reflection::ClassDescriptor;
+    use rbx_reflection::{ClassDescriptor, PropertyKind, PropertySerialization};
 
     use super::*;
 
@@ -212,6 +212,49 @@ mod test {
     #[test]
     fn bundled() {
         let _database = get_bundled();
+    }
+
+    #[test]
+    fn bundled_migration_targets_have_serializable_descriptors() {
+        for class in get_bundled().classes.values() {
+            for property in class.properties.values() {
+                let PropertyKind::Canonical {
+                    serialization: PropertySerialization::Migrate(migration),
+                } = &property.kind
+                else {
+                    continue;
+                };
+                for &target_name in migration.new_property_names() {
+                    let target = class.properties.get(target_name).unwrap_or_else(|| {
+                        panic!(
+                            "Migration for {}.{} targets missing property {target_name}.",
+                            class.name, property.name
+                        )
+                    });
+                    let canonical = match &target.kind {
+                        PropertyKind::Alias { alias_for } => {
+                            class.properties.get(*alias_for).unwrap()
+                        }
+                        _ => target,
+                    };
+                    let serialized = match &canonical.kind {
+                        PropertyKind::Canonical {
+                            serialization: PropertySerialization::Serializes,
+                        } => Some(canonical),
+                        PropertyKind::Canonical {
+                            serialization: PropertySerialization::SerializesAs(name),
+                        } => class.properties.get(*name),
+                        _ => None,
+                    };
+                    assert!(
+                        serialized.is_some(),
+                        "Migration for {}.{} targets nonserializing property {target_name}.",
+                        class.name,
+                        property.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
